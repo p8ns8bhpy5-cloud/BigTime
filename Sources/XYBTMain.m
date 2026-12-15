@@ -153,18 +153,23 @@ static void XYBTLabelSetFont(UILabel *self, SEL _cmd, UIFont *font) {
 #pragma mark - 宿主视图 hook：didMoveToWindow / layoutSubviews 遍历子视图找时钟标签
 
 // 对宿主类的这两个方法，先放行原 IMP，再遍历子视图挂接 UILabel。
-static void XYBTAttachLabelsInView(UIView *view) {
+// rootHost 始终是被 hook 的顶层时钟宿主（CSProminentTimeView 等），一路透传，
+// 这样深层 label 也能按“纯时钟宿主子树”放宽识别（小时/分钟分离的情况）。
+static void XYBTAttachLabelsInViewWithRoot(UIView *view, UIView *rootHost) {
     if (!view) return;
     @try {
-        // 只在锁屏相关宿主内递归，避免遍历整个 SB 视图树造成卡顿。
         for (UIView *sub in view.subviews) {
             if ([sub isKindOfClass:[UILabel class]]) {
-                [[XYBTClockController shared] attachLabel:(UILabel *)sub host:view];
+                [[XYBTClockController shared] attachLabel:(UILabel *)sub host:rootHost];
             } else {
-                XYBTAttachLabelsInView(sub);
+                XYBTAttachLabelsInViewWithRoot(sub, rootHost);
             }
         }
     } @catch (__unused NSException *e) {}
+}
+
+static void XYBTAttachLabelsInView(UIView *view) {
+    XYBTAttachLabelsInViewWithRoot(view, view);
 }
 
 // 每个宿主类独立的 orig IMP 指针已统一到上方 XYBTOrigSlot 机制。

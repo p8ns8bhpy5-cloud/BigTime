@@ -84,21 +84,72 @@ static const void *kXYBTLabelStateKey = &kXYBTLabelStateKey;
     if (!label || ![label isKindOfClass:[UILabel class]]) return;
     if (![XYBTConfig enabled]) return;
 
-    // 只处理“时间样式”的标签：文本形如 HH:MM（可含 AM/PM、中文上午/下午）。
-    // 非时间文本（日期/星期/通知/按钮等）一律不创建关联状态，避免给全局所有 UILabel
-    // 挂对象、加入哈希表造成内存与性能问题。空文本等后续 setText 带时间内容时再挂。
     NSString *text = label.text ?: label.attributedText.string;
-    if (![self looksLikeTimeText:text]) return;
+
+    // 识别策略（双轨）：
+    //  A) 全局 hook（host==nil，来自 setText/setFont）：只认“完整时间” HH:MM，避免误伤。
+    //  B) 纯时钟宿主子树遍历（host 是 CSProminentTimeView/CSProminentDisplayView 等）：
+    //     除完整时间外，还认“纯数字时间分量”（iOS17 大时钟可能把小时/分钟拆成两个
+    //     独立 label，冒号单独成视图）。日期宿主 SBFLockScreenDateView 不放宽，避免误挂日号。
+    BOOL isTime = [self looksLikeTimeText:text];
+    if (!isTime && host && [self isPureClockHost:host]) {
+        isTime = [self looksLikeClockComponentText:text];
+    }
+    if (!isTime) {
+        // 诊断：时钟宿主子树内的非时间 label 也记录一次，便于真机确认大时钟真实结构。
+        if (host) [self logHostLabelOnce:label text:text];
+        return;
+    }
 
     XYBTLabelState *st = [self stateForLabel:label create:YES];
     if (host) st.host = host;
     if (!st.attached) {
         st.attached = YES;
         st.originalFont = label.font ?: st.originalFont;
-        XYBTLogAlways(@"[Clock] attach time label class=%@ text=%@ font=%@",
-                      NSStringFromClass(label.class), text, label.font);
+        XYBTLogAlways(@"[Clock] attach time label class=%@ text=%@ font=%@ host=%@",
+                      NSStringFromClass(label.class), text, label.font,
+                      NSStringFromClass(host.class));
     }
     [self applyToLabel:label state:st];
+}
+
+// 纯时钟宿主（不含日期/星期）：这些子树内的纯数字 label 才可能是小时/分钟分量。
+- (BOOL)isPureClockHost:(UIView *)host {
+    NSString *cn = NSStringFromClass(host.class) ?: @"";
+    static NSArray<NSString *> *pure = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        pure = @[@"CSProminentTimeView", @"CSProminentDisplayView", @"_UIAnimatingLabel"];
+    });
+    for (NSString *p in pure) {
+        if ([cn isEqualToString:p] || [cn containsString:p]) return YES;
+    }
+    return NO;
+}
+
+// 时钟宿主子树内的诊断：每个 label 只记录一次（用关联对象标记），避免 layout 高频刷屏。
+- (void)logHostLabelOnce:(UILabel *)label text:(NSString *)text {
+    static const void *kLoggedKey = &kLoggedKey;
+    if (objc_getAssociatedObject(label, kLoggedKey)) return;
+    objc_setAssociatedObject(label, kLoggedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    XYBTLog(@"[Clock] host label class=%@ text=%@ font=%@",
+            NSStringFromClass(label.class), text ?: @"<nil>", label.font);
+}
+
+// 纯数字时间分量：1~2 位数字（小时/分钟），或带 AM/PM 的短文本。仅在时钟宿主子树内使用。
+- (BOOL)looksLikeClockComponentText:(NSString *)text {
+    if (text.length == 0 || text.length > 6) return NO;
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0 || trimmed.length > 4) return NO;
+    NSCharacterSet *digits = [NSCharacterSet decimalDigitCharacterSet];
+    // 纯 1~2 位数字（小时 0-23 / 分钟 00-59）。
+    if (trimmed.length <= 2 &&
+        [[trimmed stringByTrimmingCharactersInSet:digits] length] == 0) {
+        NSInteger v = trimmed.integerValue;
+        if (v >= 0 && v <= 59) return YES;
+    }
+    return NO;
 }
 
 - (BOOL)looksLikeTimeText:(NSString *)text {
