@@ -1480,6 +1480,23 @@ static void layoutDateWeekViews(CGFloat containerW) {
     }
 }
 
+// 沿锚点到 window 的祖先链，关闭所有 clipsToBounds=YES 的视图，避免高 HGHT 字形被系统视图裁掉。
+// 返回被关闭裁剪的视图类名列表（用于诊断）。只改裁剪标志、不改 frame/布局，锁屏视图重建后会重新创建。
+static NSString *BTUnclipAnchorChain(UIView *anchor) {
+    NSMutableArray<NSString *> *changed = [NSMutableArray array];
+    UIView *cur = anchor;
+    NSInteger depth = 0;
+    while (cur && depth < 14) {
+        if (cur.clipsToBounds) {
+            [changed addObject:[NSString stringWithFormat:@"%@(d%ld)", NSStringFromClass([cur class]), (long)depth]];
+            cur.clipsToBounds = NO;
+        }
+        cur = cur.superview;
+        depth++;
+    }
+    return changed.count ? [changed componentsJoinedByString:@","] : @"none";
+}
+
 static void ensureContainer(void) {
     if (gContainer) return;
 
@@ -1498,6 +1515,9 @@ static void ensureContainer(void) {
     gContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [anchor addSubview:gContainer];
 
+    // 关闭锚点到 window 链上的裁剪，防止高 HGHT 字形被系统视图边界切掉
+    NSString *unclipped = BTUnclipAnchorChain(anchor);
+
     gHourLabel = makeLabel();
     gMinuteLabel = makeLabel();
     gDateLabel = makeLabel();
@@ -1512,11 +1532,12 @@ static void ensureContainer(void) {
     [gContainer addSubview:gCustomLabel];
 
     writeLog([NSString stringWithFormat:
-        @"[OK]%s anchor=%@ window=%@ bounds=%@\n  anchor chain=%@",
+        @"[OK]%s anchor=%@ window=%@ bounds=%@ unclipped=%@\n  anchor chain=%@",
         fellBackToWindow ? " [FALLBACK-WINDOW]" : "",
         NSStringFromClass([anchor class]),
         NSStringFromClass([anchor.window class]),
         NSStringFromCGRect(anchor.bounds),
+        unclipped,
         describeViewChain(anchor)]);
 }
 
@@ -1534,10 +1555,11 @@ static void relinkIfNeeded(void) {
     gContainer.frame = [UIScreen mainScreen].bounds;
     gContainer.clipsToBounds = NO;
     [anchor addSubview:gContainer];
+    NSString *unclipped = BTUnclipAnchorChain(anchor);
     writeLog([NSString stringWithFormat:
-        @"[RELINK]%s anchor=%@ window=%@",
+        @"[RELINK]%s anchor=%@ window=%@ unclipped=%@",
         fellBackToWindow ? " [FALLBACK-WINDOW]" : "",
-        NSStringFromClass([anchor class]), NSStringFromClass([anchor.window class])]);
+        NSStringFromClass([anchor class]), NSStringFromClass([anchor.window class]), unclipped]);
 }
 
 // ===================== 样式应用（必须主线程） =====================
@@ -1595,10 +1617,10 @@ static void applyStyles(void) {
     // —— 读取 BigTime 面板参数（缺省值与面板一致） ——
     // 总开关沿用 LockTime 约定的 Enable 键（prefEnabled() 与各 hook 门控都读它），默认开。
     BOOL btOn = prefEnabled();
-    CGFloat btHeight = (CGFloat)readFloat(prefs, @"BTHeight", 160.0);   // HGHT 高度轴 100~220，默认 160 优雅拉长（>220 字形会崩坏）
-    // 硬夹紧：即使用户旧偏好里存了 300/500（早期版本无上限），也强制回到安全区间，杜绝字形崩坏/裁切
+    CGFloat btHeight = (CGFloat)readFloat(prefs, @"BTHeight", 160.0);   // HGHT 高度轴 100~500，默认 160 优雅拉长
+    // 硬夹紧到字体 fvar 支持范围（100~500），防止异常值；高值字形会更修长，label 高度已按实测字形自适应、锚点链已去裁剪
     if (btHeight < 100.0) btHeight = 100.0;
-    if (btHeight > 220.0) btHeight = 220.0;
+    if (btHeight > 500.0) btHeight = 500.0;
     CGFloat btWidth  = (CGFloat)readFloat(prefs, @"BTWidth", 100.0);    // wdth 宽度轴 60~100
     if (btWidth < 60.0) btWidth = 60.0;
     if (btWidth > 100.0) btWidth = 100.0;

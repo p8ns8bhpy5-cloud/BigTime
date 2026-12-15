@@ -38,7 +38,7 @@
 			<key>key</key>
 			<string>BTHeight</string>
 			<key>label</key>
-			<string>高度 HGHT（100-220）</string>
+			<string>高度 HGHT（100-500）</string>
 			<key>default</key>
 			<string>160</string>
 			<key>placeholder</key>
@@ -46,7 +46,7 @@
 			<key>keyboardType</key>
 			<string>numbersAndPunctuation</string>
 			<key>footerText</key>
-			<string>拉长核心：100=原生高度，140~180 为推荐的 iOS26 修长效果，默认 160；超过 220 数字会变形、显示不全，请勿调高。</string>
+			<string>拉长核心：100=原生，140~200 为推荐的 iOS26 修长效果（默认160）；数值越大越细长，最高500。已修复上下裁切，若高值时位置偏下可微调顶部Y。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
