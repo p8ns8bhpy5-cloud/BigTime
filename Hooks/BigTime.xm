@@ -423,17 +423,16 @@ static NSNumber *BTFindAxisId(NSString *tag) {
     return nil;
 }
 
-// 夹紧到轴范围；轴缺失时用传入的 fallback 范围
+// 夹紧到轴范围；轴缺失时用传入的 fallback 范围（default 仅用于语义完整，夹紧只看 min/max）
 static CGFloat BTClampAxis(NSString *tag, CGFloat value, CGFloat fallbackMin, CGFloat fallbackDef, CGFloat fallbackMax) {
+    (void)fallbackDef;
     NSNumber *ident = BTFindAxisId(tag);
     NSDictionary *rec = ident ? gBTAxes[ident] : nil;
-    CGFloat mn = fallbackMin, df = fallbackDef, mx = fallbackMax;
+    CGFloat mn = fallbackMin, mx = fallbackMax;
     if (rec) {
         NSNumber *a = rec[(__bridge NSString *)kCTFontVariationAxisMinimumValueKey];
-        NSNumber *b = rec[(__bridge NSString *)kCTFontVariationAxisDefaultValueKey];
         NSNumber *c = rec[(__bridge NSString *)kCTFontVariationAxisMaximumValueKey];
         if (a) mn = a.doubleValue;
-        if (b) df = b.doubleValue;
         if (c) mx = c.doubleValue;
     }
     if (value < mn) value = mn;
