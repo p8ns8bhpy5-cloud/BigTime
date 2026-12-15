@@ -479,21 +479,80 @@ static CGFloat BTMaxGlyphHeight(CGFloat size) {
     return h;
 }
 
-// 时间专用 label：重写文字绘制矩形，实现两件事——
-//  1) 顶部对齐：textRect 顶部贴齐 bounds 顶部，使“以顶部为基数向下拉长”，HGHT 增大只向下延伸；
-//  2) 防裁切：textRect 高度用 CoreText 实测的当前字形高度（btNeededHeight），不被 UILabel 默认
-//     居中/行高限制截断；宽度铺满 bounds，配合 NSTextAlignmentCenter 让文字以顶部中点为中心、
-//     字体变宽时向左右对称扩散。
+// 时间专用视图：CoreText 自绘，彻底绕开 UILabel 行盒垂直居中。
+//  背景：axs66 的 HGHT 轴围绕 baseline（≈字形顶）向下拉长，字形顶在 100~500 间几乎不动，
+//  但 font.lineHeight 随 HGHT 暴涨（120pt 下约 143→478pt）。若用 UILabel，文字会在巨大行盒里
+//  被垂直居中，baseline 随 HGHT 漂移，视觉上变成“上下一起缩、往中间收”。
+//  做法：每次渲染把 baseline 锚定到固定的“字形顶”（btTopInBounds + 实测字形顶相对 baseline），
+//  于是任意 HGHT 下字形视觉顶部都钉在同一 y，只有底部随 HGHT 收放；水平按 CTLine 宽度居中，
+//  wdth 变化时以顶部中点为中心向左右对称扩散。
 @interface BTTimeLabel : UILabel
-@property (nonatomic, assign) CGFloat btNeededHeight;
+@property (nonatomic, copy) NSString *btText;
+@property (nonatomic, strong) UIFont *btFont;
+@property (nonatomic, strong) UIColor *btColor;
+@property (nonatomic, assign) CGFloat btTopInBounds;   // 字形视觉顶相对 bounds 顶的固定偏移
+@property (nonatomic, assign) CGFloat btTopRelBaseline; // 当前字体字形顶相对 baseline（CT 坐标，正）
 @end
 @implementation BTTimeLabel
+@synthesize btText = _btText, btFont = _btFont, btColor = _btColor,
+            btTopInBounds = _btTopInBounds, btTopRelBaseline = _btTopRelBaseline;
+- (void)setBtText:(NSString *)btText {
+    _btText = [btText copy];
+    [self setNeedsDisplay];
+}
+- (void)setBtFont:(UIFont *)btFont {
+    _btFont = btFont;
+    [self setNeedsDisplay];
+}
+- (void)setBtColor:(UIColor *)btColor {
+    _btColor = btColor;
+    [self setNeedsDisplay];
+}
+- (void)setBtTopInBounds:(CGFloat)btTopInBounds {
+    _btTopInBounds = btTopInBounds;
+    [self setNeedsDisplay];
+}
+- (void)setBtTopRelBaseline:(CGFloat)btTopRelBaseline {
+    _btTopRelBaseline = btTopRelBaseline;
+    [self setNeedsDisplay];
+}
+// 让 UILabel 传给 drawTextInRect: 的 rect 始终是整个 bounds（默认会按 lineHeight 缩成行盒，
+// 导致 baseline 计算用错高度）。
 - (CGRect)textRectForBounds:(CGRect)bounds limitedToNumberOfLines:(NSInteger)numberOfLines {
     (void)numberOfLines;
-    CGFloat h = self.btNeededHeight;
-    if (h <= 0.0) h = bounds.size.height;
-    // 顶部对齐（origin.y = bounds.origin.y），全宽，高度足够容纳当前 HGHT 字形
-    return CGRectMake(bounds.origin.x, bounds.origin.y, bounds.size.width, h);
+    return bounds;
+}
+// UILabel 官方自定义文字绘制入口（比重写 drawRect: 可靠，UILabel 专用 layer 也会调用）。
+// 不调用 super：避免 UILabel 用 .text 再画一遍造成重影；时间文字完全由 CoreText 按固定 baseline 绘制。
+- (void)drawTextInRect:(CGRect)rect {
+    if (self.btText.length == 0 || !self.btFont) return;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    // UIKit 坐标（左上原点）转 CoreText 坐标（左下原点）
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, 0, rect.size.height);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+
+    NSDictionary *attrs = @{
+        (id)kCTFontAttributeName: self.btFont,   // UIFont 与 CTFont toll-free bridged，直接传
+        (id)kCTForegroundColorAttributeName: (__bridge id)(self.btColor ?: [UIColor whiteColor]).CGColor
+    };
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:self.btText attributes:attrs];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+    if (!line) { CGContextRestoreGState(ctx); return; }
+
+    CGFloat lineW = (CGFloat)CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    CGFloat x = (rect.size.width - lineW) * 0.5;   // 水平居中（wdth 变化时向左右对称扩散）
+    // baseline 锚定：字形视觉顶 = btTopInBounds（UIKit 坐标，距 bounds 顶）。
+    // CT 坐标下 baseline.y = boundsHeight - topInBounds - topRelBaseline。
+    CGFloat topRel = self.btTopRelBaseline > 0.0 ? self.btTopRelBaseline : self.btFont.ascender;
+    CGFloat baselineY = rect.size.height - self.btTopInBounds - topRel;
+    // CTLineDraw 只接收 line/context，绘制起点由 text position 决定
+    CGContextSetTextPosition(ctx, x, baselineY);
+    CTLineDraw(line, ctx);
+    CFRelease(line);
+    CGContextRestoreGState(ctx);
 }
 @end
 
@@ -884,11 +943,17 @@ static void refreshTexts(void) {
             // 时间1 拆分：时钟 / 分钟两个独立标签，中间不显示冒号
             gHourLabel.hidden = NO;
             gHourLabel.text = ltHourString();
+            if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+                ((BTTimeLabel *)gHourLabel).btText = gHourLabel.text;
+            }
             if (gMinuteLabel) { gMinuteLabel.hidden = NO; gMinuteLabel.text = ltMinuteString(); }
         } else {
             // 时间1 合并：完整时间（带冒号），分钟标签隐藏
             gHourLabel.hidden = NO;
             gHourLabel.text = ltTimeString();
+            if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+                ((BTTimeLabel *)gHourLabel).btText = gHourLabel.text;
+            }
             if (gMinuteLabel) gMinuteLabel.hidden = YES;
         }
     }
@@ -1670,37 +1735,39 @@ static void BTApplyTimeLayout(CGFloat axis, CGFloat topY) {
     if (containerW <= 0.0) containerW = [UIScreen mainScreen].bounds.size.width;
 
     UIFont *vf = BTMakeVariableFont(gBTSize, axis, gBTWidth, gBTWeight);
-    if (vf) {
-        gHourLabel.font = vf;
-    } else {
-        gHourLabel.font = [UIFont systemFontOfSize:gBTSize weight:UIFontWeightSemibold];
-    }
+    if (!vf) vf = [UIFont systemFontOfSize:gBTSize weight:UIFontWeightSemibold];
+    gHourLabel.font = vf;   // 保留，供诊断日志读取 fontName/lineHeight
     gHourLabel.layer.affineTransform = CGAffineTransformIdentity;
     gHourLabel.textColor = gBTColor ?: [UIColor whiteColor];
     gHourLabel.textAlignment = NSTextAlignmentCenter;
     gHourLabel.clipsToBounds = NO;
+    gHourLabel.backgroundColor = [UIColor clearColor];
 
+    // 关键：label 顶部 y 与高度都固定（高度按 HGHT=500 最大字形预留，防裁切），
+    // 回缩时只改 axis，绝不改 frame.y / frame.height —— 顶部位置恒定。
     CGFloat cx = gBTCenterX * containerW;
-    CGFloat lineH = gHourLabel.font.lineHeight;
-    if (lineH <= 0.0) lineH = gBTSize * 1.2;
-    CGFloat gMinY = 0.0, gMaxY = 0.0;
-    CGFloat glyphH = BTMeasureGlyphBounds(gHourLabel.font, &gMinY, &gMaxY);
-    if (glyphH <= 0.0) {
-        CGFloat factor = 0.73 + MAX(0.0, axis - 100.0) * 0.0052;
-        glyphH = gBTSize * factor;
-        gMinY = -glyphH * 0.6;
-        gMaxY = glyphH * 0.4;
-    }
-    CGFloat needH = ceil(MAX(lineH, glyphH) + gBTSize * 0.10);
-    if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
-        ((BTTimeLabel *)gHourLabel).btNeededHeight = needH;
-    }
     CGFloat maxGlyphH = BTMaxGlyphHeight(gBTSize);
     CGFloat labelH = ceil(maxGlyphH * 1.10 + gBTSize * 0.20);
     CGFloat labelX = cx - containerW / 2.0;
     gHourLabel.frame = CGRectMake(labelX, topY, containerW, labelH);
-    [gHourLabel setNeedsLayout];
-    [gHourLabel layoutIfNeeded];
+
+    // CoreText 自绘：baseline 锚定固定字形顶。
+    // 字形顶相对 baseline 在各 HGHT 下几乎不变（axs66 围绕 baseline 向下拉长），
+    // 故 btTopInBounds 取一个固定小内边距，配合当前 axis 的 topRelBaseline 反算 baselineY，
+    // 使任意 HGHT 下字形视觉顶都钉在 label 顶部同一位置，只有底部随 HGHT 上收/下放。
+    if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+        BTTimeLabel *tl = (BTTimeLabel *)gHourLabel;
+        // 复用上面已构建的 vf 实测字形顶相对 baseline（maxY），避免重复建字体
+        CGFloat mn = 0.0, mx = 0.0;
+        CGFloat measured = BTMeasureGlyphBounds(vf, &mn, &mx);
+        CGFloat topRel = (measured > 0.0 && mx > 0.0) ? mx : gBTSize * 0.715;
+        tl.btFont = vf;
+        tl.btColor = gBTColor ?: [UIColor whiteColor];
+        tl.btTopInBounds = gBTSize * 0.04;   // 字形顶距 label 顶的固定视觉内边距
+        tl.btTopRelBaseline = topRel;
+        if (tl.btText.length == 0) tl.btText = gHourLabel.text ?: @"";
+        [tl setNeedsDisplay];
+    }
 }
 
 // ===================== 通知 / 音乐播放器出现时：时间高度回缩状态机 =====================
@@ -1794,30 +1861,37 @@ static CGFloat BTShrinkComputeTargetAxis(CGFloat cardTop, UIWindow *win,
                                           CGFloat *outOverlap, CGFloat *outNaturalBottom, CGFloat *outLabelTop) {
     if (!gHourLabel || !win) return gBTBaseAxis;
 
-    // label 顶部在 window 坐标系（BTTimeLabel 顶部对齐，label 顶≈字形顶；每帧转换以兼容系统位移）
+    // label 顶部在 window 坐标系（frame.y 恒定 = 用户 topY；每帧转换以兼容系统位移）
     CGRect labelWin = [gHourLabel convertRect:gHourLabel.bounds toView:win];
     CGFloat labelTopWin = CGRectGetMinY(labelWin);
+    // 与 BTApplyTimeLayout 完全一致的固定字形顶内边距
+    CGFloat topPad = gBTSize * 0.04;
 
-    CGFloat baseH = gBTBaseGlyphH > 0.0 ? gBTBaseGlyphH : BTMeasureAxisGlyphH(gBTBaseAxis);
-    CGFloat minH  = gBTMinGlyphH  > 0.0 ? gBTMinGlyphH  : BTMeasureAxisGlyphH(gShrinkHeight);
-    if (baseH <= 0.0) baseH = gBTSize * 2.0;
-    if (minH <= 0.0 || minH > baseH) minH = baseH * 0.5;
+    // 基础态 / 最短态的字形 ink 高度（applyStyles 时按当前字号/轴实测并缓存，避免每帧建字体）
+    CGFloat baseInkH = gBTBaseGlyphH > 0.0 ? gBTBaseGlyphH : BTMeasureAxisGlyphH(gBTBaseAxis);
+    CGFloat minInkH  = gBTMinGlyphH  > 0.0 ? gBTMinGlyphH  : BTMeasureAxisGlyphH(gShrinkHeight);
+    if (baseInkH <= 0.0) baseInkH = gBTSize * 2.0;
+    if (minInkH <= 0.0 || minInkH > baseInkH) minInkH = baseInkH * 0.5;
 
-    CGFloat naturalBottom = labelTopWin + baseH;
+    // 顶部固定：字形视觉顶 = label 顶 + 固定内边距；自然底部 = 字形顶 + 基础 ink 高
+    CGFloat inkTopWin = labelTopWin + topPad;
+    CGFloat naturalBottom = inkTopWin + baseInkH;
     CGFloat overlap = naturalBottom - cardTop;   // >0：卡片顶部已进入时间自然底部之上
     if (outOverlap) *outOverlap = overlap;
     if (outNaturalBottom) *outNaturalBottom = naturalBottom;
     if (outLabelTop) *outLabelTop = labelTopWin;
 
-    // 时间底部目标 = 卡片顶部上方留 gap；对应目标字形高度（顶部固定）
-    CGFloat desiredH = (cardTop - kBTContactGap) - labelTopWin;
-    if (desiredH > baseH) desiredH = baseH;   // 未接触 / 卡片在下方：保持自然拉长
-    if (desiredH < minH) desiredH = minH;      // 卡片顶到很上面：钳到最短
+    // 时间底部目标 = 卡片顶部上方留 gap（顶部固定，底部跟随卡片）。
+    // 把“目标底部”换算成相对固定字形顶的目标字形高度，再在 [最短, 基础] 间反算 HGHT。
+    CGFloat desiredBottom = cardTop - kBTContactGap;
+    CGFloat desiredInkH = desiredBottom - inkTopWin;
+    if (desiredInkH > baseInkH) desiredInkH = baseInkH;  // 未接触 / 卡片在下方：保持自然拉长
+    if (desiredInkH < minInkH) desiredInkH = minInkH;    // 卡片顶到很上面：钳到最短
 
-    // 字形高度 -> HGHT 轴：在 [最短轴, 基础轴] 之间按两端实测高度线性反算（可变字体该区间近似线性）
+    // 字形高度 -> HGHT 轴：在 [最短轴, 基础轴] 之间按两端实测高度线性反算（该字体高度随轴近似线性）
     CGFloat axis = gBTBaseAxis;
-    if (baseH - minH > 0.5) {
-        CGFloat t = (desiredH - minH) / (baseH - minH);
+    if (baseInkH - minInkH > 0.5) {
+        CGFloat t = (desiredInkH - minInkH) / (baseInkH - minInkH);
         t = MAX(0.0, MIN(1.0, t));
         axis = gShrinkHeight + (gBTBaseAxis - gShrinkHeight) * t;
     }
