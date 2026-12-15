@@ -18,6 +18,7 @@
 #import <objc/message.h>
 #import <sys/file.h>
 #import <sys/stat.h>
+#import <dlfcn.h>
 #import <errno.h>
 
 #import "BTConfig.h"
@@ -455,6 +456,17 @@ static void BTPrefsChanged(CFNotificationCenterRef center, void *observer, CFStr
 
 #pragma mark - 单例锁
 
+// 返回本 dylib 实际被 dyld 加载的路径（用于真机确认注入的是哪个目录的副本）
+static NSString *BTSelfImagePath(void) {
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    // 传入本函数自身地址，dladdr 会定位到包含它的镜像
+    if (dladdr((void *)&BTSelfImagePath, &info) && info.dli_fname) {
+        return [NSString stringWithUTF8String:info.dli_fname];
+    }
+    return @"(unknown)";
+}
+
 static int BTAcquireSingletonLock(void) {
     const char *lockPath = "/var/mobile/Library/BigTime.singleton.lock";
     int fd = open(lockPath, O_CREAT | O_RDWR, 0666);
@@ -522,6 +534,26 @@ static int BTAcquireSingletonLock(void) {
 #pragma mark - 入口
 
 %ctor {
+    // 0) 独立铁证：不依赖任何自定义日志函数，直接用 Foundation 写一个 ctor 标记文件。
+    //    只要 dylib 被 dyld 加载并执行 ctor，这个文件就一定会出现（除非沙盒完全禁止写 /var/mobile）。
+    @autoreleasepool {
+        @try {
+            NSString *proc = [[NSProcessInfo processInfo] processName] ?: @"?";
+            // 用 dladdr 取本 dylib 实际加载路径，确认注入器加载的是哪个目录的文件
+            NSString *selfPath = BTSelfImagePath();
+            NSString *mark = [NSString stringWithFormat:
+                @"BigTime ctor fired\n"
+                @"time=%@\nproc=%@ pid=%d\nselfPath=%@\n",
+                [NSDate date], proc, getpid(), selfPath];
+            // 追加写（多次注入/多次注销都保留）
+            NSData *d = [mark dataUsingEncoding:NSUTF8StringEncoding];
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:@"/var/mobile/BigTime.ctor"];
+            if (fh) { [fh seekToEndOfFile]; [fh writeData:d]; [fh closeFile]; }
+            else { [d writeToFile:@"/var/mobile/BigTime.ctor" atomically:YES]; }
+            chmod("/var/mobile/BigTime.ctor", 0666);
+        } @catch (__unused NSException *e) {}
+    }
+
     // 1) 最先初始化日志并写“进程已加载”铁证（在抢锁之前，确保只要 dylib 被注入就有记录）
     BTLogInit();
     NSString *procName = [[NSProcessInfo processInfo] processName] ?: @"?";

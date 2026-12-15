@@ -6,4 +6,4 @@ Description: 仿 iOS26 锁屏大时间拉长（axs66 可变字体：高度/宽�
 Maintainer: 小鱼 <xiaoyu@example.com>
 Author: 小鱼 <xiaoyu@example.com>
 Section: Tweaks
-Depends: mobilesubstrate (>= 0.9.5000) | ellekit (>= 0.1), preferenceloader
+Depends: mobilesubstrate (>= 0.9.5000), firmware (>= 15.0), preferenceloader
