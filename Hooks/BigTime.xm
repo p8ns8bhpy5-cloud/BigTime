@@ -432,10 +432,13 @@ static UIFont *BTMakeVariableFont(CGFloat size, CGFloat height, CGFloat width, C
     return font;
 }
 
-// 用 CoreText 实测变体字体在代表性字符串（覆盖全部数字+冒号）下的实际字形高度。
+// 用 CoreText 实测变体字体在代表性字符串（覆盖全部数字+冒号）下的实际字形边界。
 // 关键：HGHT 轴拉高时字形主要向基线下方延伸，UIFont.lineHeight 在个别 iOS 版本上
 // 不随 variation 刷新，直接用 CTFontGetBoundingRectsForGlyphs 量真实 bbox 最可靠。
-static CGFloat BTMeasureGlyphHeight(UIFont *font) {
+// outMinY/outMaxY 为相对基线的上下边界（pt，基线 y=0）；返回字形总高。
+static CGFloat BTMeasureGlyphBounds(UIFont *font, CGFloat *outMinY, CGFloat *outMaxY) {
+    if (outMinY) *outMinY = 0;
+    if (outMaxY) *outMaxY = 0;
     if (!font) return 0;
     CTFontRef ct = (__bridge CTFontRef)font;
     NSString *sample = @"00:00";
@@ -453,7 +456,13 @@ static CGFloat BTMeasureGlyphHeight(UIFont *font) {
         maxY = MAX(maxY, CGRectGetMaxY(rects[i]));
     }
     if (minY == CGFLOAT_MAX) return 0;
+    if (outMinY) *outMinY = minY;
+    if (outMaxY) *outMaxY = maxY;
     return maxY - minY;
+}
+
+static CGFloat BTMeasureGlyphHeight(UIFont *font) {
+    return BTMeasureGlyphBounds(font, NULL, NULL);
 }
 
 // ===================== 全局视图状态 =====================
@@ -1657,17 +1666,30 @@ static void applyStyles(void) {
         gHourLabel.clipsToBounds = NO;   // 显式不裁剪，防止高 HGHT 字形被 label 边界切掉
 
         // 位置：centerX 为容器宽度比例，topY 为 label 顶部；整行宽铺满容器，文字居中向两侧展开。
-        // label 高度取“字体行高”与“CoreText 实测字形高度”的较大值，再留余量，
-        // 保证 HGHT 轴拉高后字形（尤其向基线下方延伸的部分）绝不被裁切。
+        // 【防裁切关键】UILabel 文字绘制会被 clip 到自身 bounds（backing store），因此 label 高度必须
+        // 严格大于 HGHT 拉高后的真实字形高度。这里用 CoreText 实测字形上下边界，取充足余量，
+        // 并以 UIKit 自身 lineHeight/sizeToFit 度量兜底，保证任何 HGHT（含 300/500）都不被切。
         CGFloat cx = btCenterX * containerW;
         CGFloat lineH = gHourLabel.font.lineHeight;
         if (lineH <= 0) lineH = btSize * 1.2;
-        CGFloat glyphH = BTMeasureGlyphHeight(gHourLabel.font);
+        CGFloat gMinY = 0, gMaxY = 0;
+        CGFloat glyphH = BTMeasureGlyphBounds(gHourLabel.font, &gMinY, &gMaxY);
+        // 兜底：若 CoreText 测量失败，用字号×轴系数估算（HGHT 越大越高）
+        if (glyphH <= 0) {
+            CGFloat factor = 0.73 + MAX(0, btHeight - 100.0) * 0.0052;  // 实测 HGHT100≈0.73em，每+100 约+0.52em
+            glyphH = btSize * factor;
+            gMinY = -glyphH * 0.6; gMaxY = glyphH * 0.4;
+        }
+        // label 高度：取行高与实测字形高的较大值，再加 35% 余量 + 0.3em，绝对容纳
         CGFloat baseH = MAX(lineH, glyphH);
-        CGFloat labelH = ceil(baseH * 1.22 + btSize * 0.12);   // 余量：22% + 0.12em，容纳延伸与抗锯齿
+        CGFloat labelH = ceil(baseH * 1.35 + btSize * 0.30);
+        // 宽度铺满容器；高度足够；顶部在 topY。center 用 frame 中心，保证水平居中。
         CGRect lf = CGRectMake(0, btTopY, containerW, labelH);
         gHourLabel.frame = lf;
         gHourLabel.center = CGPointMake(cx, btTopY + labelH / 2.0);
+        // 强制布局，让 UILabel 按新 frame/font 重新排版
+        [gHourLabel setNeedsLayout];
+        [gHourLabel layoutIfNeeded];
 
         // 记录一次实际生效参数，便于诊断（仅在参数变化时写，避免刷屏）
         static NSString *lastBTKey = nil;
@@ -1678,12 +1700,12 @@ static void applyStyles(void) {
             lastBTKey = curKey;
             UIFont *cf = gHourLabel.font;
             writeLog([NSString stringWithFormat:
-                @"[BT-STYLE] on=%d HGHT=%.0f wdth=%.0f wght=%.0f size=%.0f cx=%.3f topY=%.0f color=%@ font=%@ lh=%.1f glyphH=%.1f asc=%.1f desc=%.1f labelFrame=%@ containerW=%.0f anchor=%@",
+                @"[BT-STYLE] on=%d HGHT=%.0f wdth=%.0f wght=%.0f size=%.0f cx=%.3f topY=%.0f color=%@ font=%@ lh=%.1f glyphH=%.1f glyphY=[%.1f,%.1f] asc=%.1f desc=%.1f labelH=%.1f labelFrame=%@ containerW=%.0f anchor=%@",
                 btOn, btHeight, btWidth, btWeight, btSize, btCenterX, btTopY,
                 prefs[@"BTColorHex"] ?: @"FFFFFF",
                 vf ? [NSString stringWithFormat:@"%@ %.1f", vf.fontName, vf.pointSize] : @"SYSTEM-FALLBACK",
-                cf.lineHeight, glyphH, cf.ascender, cf.descender,
-                NSStringFromCGRect(gHourLabel.frame), containerW,
+                cf.lineHeight, glyphH, gMinY, gMaxY, cf.ascender, cf.descender,
+                labelH, NSStringFromCGRect(gHourLabel.frame), containerW,
                 gAnchorView ? NSStringFromCGRect(gAnchorView.bounds) : @"nil"]);
         }
     }
