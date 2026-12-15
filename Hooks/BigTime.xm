@@ -1954,12 +1954,21 @@ static BOOL BTShrinkScanArtwork(UIView *view, UIWindow *win, BOOL inMedia,
             [outCandidates addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f@(%.0f,%.0f)%@",
                 cn, w, h, CGRectGetMinX(r), CGRectGetMinY(r), nameArt ? @"/name" : @"/img"]];
         }
-        // 命中层：强类名封面 / 媒体容器内图片 / 超大图片兜底（要求更大，避免误判壁纸）
+        // 命中层（高置信，杜绝壁纸误判）：
+        //  ① 强封面类名（MRUArtworkView 等）且近方形；
+        //  ② 媒体容器内的 UIImageView 且近方形、不铺满整个 window。
+        //  绝不能用“脱离容器的超大 UIImageView”兜底：壁纸窗口 _SBWallpaperSecureWindow 里的
+        //  壁纸就是 320x693 全屏 UIImageView，v28 曾因此把时间永久压到 100（拉长失效事故）。
         BOOL hit = NO;
         if (looksBig && !noise) {
-            if (nameArt) hit = YES;
-            else if (selfMedia && isImageView) hit = YES;
-            else if (isImageView && w >= screenW * 0.60 && h >= screenH * 0.30) hit = YES;
+            CGFloat ratio = w / MAX(h, 1.0);
+            BOOL squareish = (ratio >= 0.50 && ratio <= 2.0);
+            BOOL fillsWindow = (w >= screenW * 0.98 && h >= screenH * 0.98);
+            if (nameArt && squareish) {
+                hit = YES;
+            } else if (selfMedia && isImageView && squareish && !fillsWindow) {
+                hit = YES;
+            }
         }
         if (hit) {
             big = YES;
@@ -2086,11 +2095,26 @@ static void BTShrinkTick(CADisplayLink *link) {
         UIWindow *artWin = gArtworkWin;
         if (gArtworkView && !gArtworkView.hidden && gArtworkView.alpha > 0.05 && gArtworkView.window) {
             artWin = gArtworkView.window;   // 以封面实际所在 window 为准，避免缓存 window 偏差
-            artW = gArtworkView.bounds.size.width;
-            artH = gArtworkView.bounds.size.height;
-            CGFloat screenW = artWin.bounds.size.width > 0 ? artWin.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
-            CGFloat screenH = artWin.bounds.size.height > 0 ? artWin.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
-            if (BTArtworkLooksBig(artW, artH, screenW, screenH)) bigArt = YES;
+            // 双保险：缓存视图若落在壁纸/主屏/控制中心/状态栏/键盘等非锁屏 window，一律不触发
+            NSString *awCN = NSStringFromClass(artWin.class) ?: @"";
+            BOOL awNoise = [awCN containsString:@"Wallpaper"] || [awCN containsString:@"HomeScreen"] ||
+                           [awCN containsString:@"ControlCenter"] || [awCN containsString:@"StatusBar"] ||
+                           [awCN containsString:@"Keyboard"] || [awCN containsString:@"InputSet"];
+            if (!awNoise) {
+                artW = gArtworkView.bounds.size.width;
+                artH = gArtworkView.bounds.size.height;
+                CGFloat screenW = artWin.bounds.size.width > 0 ? artWin.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+                CGFloat screenH = artWin.bounds.size.height > 0 ? artWin.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
+                CGFloat ratio = artW / MAX(artH, 1.0);
+                BOOL squareish = (ratio >= 0.50 && ratio <= 2.0);
+                BOOL fillsWindow = (artW >= screenW * 0.98 && artH >= screenH * 0.98);
+                // 强类名封面可接受铺满；媒体容器图片必须近方形且不铺满（防壁纸根视图）
+                BOOL strongArt = [gArtworkClass containsString:@"Artwork"] ||
+                                 [gArtworkClass containsString:@"AlbumArt"] ||
+                                 [gArtworkClass containsString:@"CoverView"];
+                BOOL shapeOK = strongArt ? squareish : (squareish && !fillsWindow);
+                if (shapeOK && BTArtworkLooksBig(artW, artH, screenW, screenH)) bigArt = YES;
+            }
         }
         if (bigArt) gArtworkBig = YES;
         else if (!gArtworkView) gArtworkBig = NO;   // 封面视图被释放/消失
@@ -2203,8 +2227,10 @@ static void BTShrinkPoll(void) {
         UIView *foundCard = nil;
         BOOL found = BTShrinkScanView(win, win, &top, &foundClass, &foundCard);
 
-        // 扫描“放大的音乐封面”：遍历所有 window（全屏封面可能在独立 window），取最大命中。
-        // 0.08s 一次，锁屏视图树不大，开销可忽略。
+        // 扫描“放大的音乐封面”：只扫锁屏 window（gContainer.window，真机为 SBCoverSheetWindow）。
+        // 绝不能遍历所有 window：壁纸窗口 _SBWallpaperSecureWindow 内有全屏 UIImageView(320x693)，
+        // v28 曾被“超大图片兜底”误判成封面，导致时间永久压到 100（拉长失效事故）；
+        // 主屏/控制中心/切换器/状态栏/键盘窗口同理必须排除。全屏专辑封面是锁屏内状态，就在本 window。
         UIView *bigArt = nil;
         UIWindow *bigArtWin = nil;
         NSString *bigArtClass = nil;
@@ -2212,15 +2238,22 @@ static void BTShrinkPoll(void) {
         NSMutableArray *cands = [NSMutableArray array];
         NSMutableArray *bigShapes = [NSMutableArray array];
         BOOL artBig = NO;
-        for (UIWindow *w in BTAllWindows()) {
+        NSString *artWinCN = NSStringFromClass(win.class) ?: @"";
+        BOOL artWinNoise = [artWinCN containsString:@"Wallpaper"] ||
+                           [artWinCN containsString:@"HomeScreen"] ||
+                           [artWinCN containsString:@"ControlCenter"] ||
+                           [artWinCN containsString:@"StatusBar"] ||
+                           [artWinCN containsString:@"Keyboard"] ||
+                           [artWinCN containsString:@"InputSet"];
+        if (win && !artWinNoise) {
             UIView *candView = nil; NSString *candClass = nil; CGFloat cw = 0, ch = 0;
             NSMutableArray *c = [NSMutableArray array];
             NSMutableArray *sh = [NSMutableArray array];
-            BOOL hit = BTShrinkScanArtwork(w, w, NO, &candView, &candClass, &cw, &ch, c, sh);
+            BOOL hit = BTShrinkScanArtwork(win, win, NO, &candView, &candClass, &cw, &ch, c, sh);
             [cands addObjectsFromArray:c];
             [bigShapes addObjectsFromArray:sh];
-            if (hit && candView && (!bigArt || cw > artW)) {
-                artBig = YES; bigArt = candView; bigArtWin = w;
+            if (hit && candView) {
+                artBig = YES; bigArt = candView; bigArtWin = win;
                 bigArtClass = candClass; artW = cw; artH = ch;
             }
         }
