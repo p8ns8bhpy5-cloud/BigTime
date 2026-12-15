@@ -8,7 +8,9 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = BigTime
 BigTime_FILES = $(wildcard Hooks/*.xm Sources/*.m)
-BigTime_CFLAGS = -fobjc-arc -I./Headers -I./Sources
+BigTime_CFLAGS = -fobjc-arc -I./Headers -I./Sources \
+                 -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
+                 -Wno-unused-parameter -Wno-unused-value
 BigTime_FRAMEWORKS = UIKit Foundation CoreFoundation CoreText QuartzCore
 # NathanLR + ElleKit 进程内只有 libellekit，没有独立 CydiaSubstrate.framework，
 # 也不保证导出 MSHookMessageEx。改用 Logos internal generator：

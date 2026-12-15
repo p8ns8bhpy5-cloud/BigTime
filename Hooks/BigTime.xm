@@ -77,11 +77,6 @@ static void restoreNativeTime(void);          // 只恢复原生时间（时间1
 static void restoreDateWeekNative(void);       // 只恢复原生日期与星期（日期星期关闭 / 总开关关闭）
 static void layoutDateWeekViews(CGFloat containerW);
 
-// 时间1 激活判定：开关开启返回 1，否则 0（时间2 已独立成插件，主插件无互斥）
-static NSInteger resolveTimeActive(NSDictionary *prefs) {
-    return readInt(prefs, @"Time1Enabled", 1) ? 1 : 0;
-}
-
 // 解析一段 “FFFFFF,100” 颜色文本（逗号前六位十六进制，# 可省略；逗号后透明度 0-100，可省略默认 100）。
 // 兼容旧版独立 <Prefix>Alpha 键：文本内未带透明度时回退旧键，再回退 100。
 static UIColor *parseHexColor(NSString *raw, NSDictionary *prefs, NSString *prefix) {
@@ -188,31 +183,6 @@ static NSArray<NSString *> *splitPair(NSString *raw) {
     return @[a, b];
 }
 
-// 字号粗细双段（时间 6 档）：<Prefix>SizeWeight = “时钟大小,时钟粗细/分钟大小,分钟粗细”
-static void readSizeWeightPair(NSDictionary *prefs, NSString *prefix,
-                                CGFloat defSize1, NSInteger defW1, CGFloat defSize2, NSInteger defW2,
-                                CGFloat *outSize1, NSInteger *outW1, CGFloat *outSize2, NSInteger *outW2) {
-    NSArray<NSString *> *parts = splitPair(prefs[[NSString stringWithFormat:@"%@SizeWeight", prefix]]);
-    parseSizeWeight(parts[0], defSize1, defW1, 6, outSize1, outW1);
-    parseSizeWeight(parts[1], defSize2, defW2, 6, outSize2, outW2);
-}
-
-// 颜色双段：<Prefix>ColorHex = “时钟hex,时钟alpha/分钟hex,分钟alpha”
-static void readHexColorPair(NSDictionary *prefs, NSString *prefix,
-                             UIColor **out1, UIColor **out2) {
-    NSArray<NSString *> *parts = splitPair(prefs[[NSString stringWithFormat:@"%@ColorHex", prefix]]);
-    *out1 = parseHexColor(parts[0], prefs, prefix);
-    *out2 = parseHexColor(parts[1], prefs, prefix);
-}
-
-// 字体双段：<Prefix>Font = “时钟字体文件/分钟字体文件”，留空系统字体
-static void readFontPair(NSDictionary *prefs, NSString *prefix,
-                         NSString **out1, NSString **out2) {
-    NSArray<NSString *> *parts = splitPair(prefs[[NSString stringWithFormat:@"%@Font", prefix]]);
-    *out1 = parts[0].length ? parts[0] : @"";
-    *out2 = parts[1].length ? parts[1] : @"";
-}
-
 // ===================== 自定义字体注册与解析 =====================
 // 日期 / 星期 / 自定义标签字重档位（数字输入 1-4，默认 4）：1 细体 2 常规 3 中等 4 粗体
 static CGFloat weightValue(NSInteger n) {
@@ -221,19 +191,6 @@ static CGFloat weightValue(NSInteger n) {
         case 2: return UIFontWeightRegular;
         case 3: return UIFontWeightMedium;
         case 4:
-        default: return UIFontWeightBold;
-    }
-}
-
-// 时间标签 6 档字重（1 细体 2 常规 3 中等 4 半粗 5 粗体[默认] 6 特粗），越界回退 5
-static CGFloat weightValueTime6(NSInteger n) {
-    switch (n) {
-        case 1: return UIFontWeightThin;
-        case 2: return UIFontWeightRegular;
-        case 3: return UIFontWeightMedium;
-        case 4: return UIFontWeightSemibold;
-        case 6: return UIFontWeightHeavy;
-        case 5:
         default: return UIFontWeightBold;
     }
 }
@@ -306,12 +263,6 @@ static UIFont *resolveLabelFont(NSDictionary *prefs, NSString *prefix, CGFloat s
     NSString *fontFile = prefs[[NSString stringWithFormat:@"%@Font", prefix]];
     if (weightIdx < 1 || weightIdx > 4) weightIdx = 4;
     return fontForFileWeight(fontFile, size, weightValue(weightIdx));
-}
-
-// 时间双段字体：分别传入时钟 / 分钟字体文件名，6 档字重
-static UIFont *resolveTimeLabelFontFile(NSString *fontFile, CGFloat size, NSInteger weightIdx) {
-    if (weightIdx < 1 || weightIdx > 6) weightIdx = 5;
-    return fontForFileWeight(fontFile, size, weightValueTime6(weightIdx));
 }
 
 // ===================== BigTime 可变字体拉长引擎（axs66.otf HGHT/wdth/wght） =====================
