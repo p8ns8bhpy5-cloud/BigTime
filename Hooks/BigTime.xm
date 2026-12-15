@@ -465,6 +465,38 @@ static CGFloat BTMeasureGlyphHeight(UIFont *font) {
     return BTMeasureGlyphBounds(font, NULL, NULL);
 }
 
+// 按轴上限 HGHT=500 实测最大字形高度（只与字号有关，按字号缓存）。
+// 用途：label 容器高度固定按“字体最大值”预留，用户把 HGHT 拉到任意值（含 500）都绝不裁切。
+static CGFloat BTMaxGlyphHeight(CGFloat size) {
+    static CGFloat cachedSize = -1.0;
+    static CGFloat cachedH = 0.0;
+    if (cachedH > 0.0 && fabs(cachedSize - size) < 0.5) return cachedH;
+    UIFont *mf = BTMakeVariableFont(size, 500.0, 100.0, 400.0);
+    CGFloat h = BTMeasureGlyphHeight(mf);
+    if (h <= 0.0) h = size * 3.7;   // 实测 axs66 HGHT=500 ≈ 3.57em，兜底留余量
+    cachedSize = size;
+    cachedH = h;
+    return h;
+}
+
+// 时间专用 label：重写文字绘制矩形，实现两件事——
+//  1) 顶部对齐：textRect 顶部贴齐 bounds 顶部，使“以顶部为基数向下拉长”，HGHT 增大只向下延伸；
+//  2) 防裁切：textRect 高度用 CoreText 实测的当前字形高度（btNeededHeight），不被 UILabel 默认
+//     居中/行高限制截断；宽度铺满 bounds，配合 NSTextAlignmentCenter 让文字以顶部中点为中心、
+//     字体变宽时向左右对称扩散。
+@interface BTTimeLabel : UILabel
+@property (nonatomic, assign) CGFloat btNeededHeight;
+@end
+@implementation BTTimeLabel
+- (CGRect)textRectForBounds:(CGRect)bounds limitedToNumberOfLines:(NSInteger)numberOfLines {
+    (void)numberOfLines;
+    CGFloat h = self.btNeededHeight;
+    if (h <= 0.0) h = bounds.size.height;
+    // 顶部对齐（origin.y = bounds.origin.y），全宽，高度足够容纳当前 HGHT 字形
+    return CGRectMake(bounds.origin.x, bounds.origin.y, bounds.size.width, h);
+}
+@end
+
 // ===================== 全局视图状态 =====================
 static UIView   *gContainer   = nil;
 static UILabel  *gHourLabel   = nil;   // 时钟（时间拆分前段）
@@ -1527,7 +1559,11 @@ static void ensureContainer(void) {
     // 关闭锚点到 window 链上的裁剪，防止高 HGHT 字形被系统视图边界切掉
     NSString *unclipped = BTUnclipAnchorChain(anchor);
 
-    gHourLabel = makeLabel();
+    gHourLabel = [[BTTimeLabel alloc] init];   // 时间专用：顶部对齐 + 实测高度防裁切
+    gHourLabel.backgroundColor = [UIColor clearColor];
+    gHourLabel.textColor = [UIColor whiteColor];
+    gHourLabel.adjustsFontSizeToFitWidth = NO;
+    gHourLabel.textAlignment = NSTextAlignmentCenter;
     gMinuteLabel = makeLabel();
     gDateLabel = makeLabel();
     gWeekLabel = makeLabel();
@@ -1665,10 +1701,10 @@ static void applyStyles(void) {
         gHourLabel.textAlignment = NSTextAlignmentCenter;
         gHourLabel.clipsToBounds = NO;   // 显式不裁剪，防止高 HGHT 字形被 label 边界切掉
 
-        // 位置：centerX 为容器宽度比例，topY 为 label 顶部；整行宽铺满容器，文字居中向两侧展开。
-        // 【防裁切关键】UILabel 文字绘制会被 clip 到自身 bounds（backing store），因此 label 高度必须
-        // 严格大于 HGHT 拉高后的真实字形高度。这里用 CoreText 实测字形上下边界，取充足余量，
-        // 并以 UIKit 自身 lineHeight/sizeToFit 度量兜底，保证任何 HGHT（含 300/500）都不被切。
+        // 位置锚点（按用户要求）：
+        //  · 垂直：以“顶部”为基数向下拉长——label 顶部固定在 btTopY，文字顶部对齐，HGHT 增大只向下延伸；
+        //  · 水平：以“顶部中点”为中心——label 铺满容器、textAlignment=center，字体变宽时向左右对称扩散。
+        //  · 容器高度按轴最大值 HGHT=500 的实测字形高度固定预留，任何轴值都不裁切。
         CGFloat cx = btCenterX * containerW;
         CGFloat lineH = gHourLabel.font.lineHeight;
         if (lineH <= 0) lineH = btSize * 1.2;
@@ -1680,14 +1716,18 @@ static void applyStyles(void) {
             glyphH = btSize * factor;
             gMinY = -glyphH * 0.6; gMaxY = glyphH * 0.4;
         }
-        // label 高度：取行高与实测字形高的较大值，再加 35% 余量 + 0.3em，绝对容纳
-        CGFloat baseH = MAX(lineH, glyphH);
-        CGFloat labelH = ceil(baseH * 1.35 + btSize * 0.30);
-        // 宽度铺满容器；高度足够；顶部在 topY。center 用 frame 中心，保证水平居中。
-        CGRect lf = CGRectMake(0, btTopY, containerW, labelH);
-        gHourLabel.frame = lf;
-        gHourLabel.center = CGPointMake(cx, btTopY + labelH / 2.0);
-        // 强制布局，让 UILabel 按新 frame/font 重新排版
+        // 当前 HGHT 下文字绘制所需高度（取行高与实测字形高的较大值 + 0.1em 余量），交给 BTTimeLabel 顶部对齐
+        CGFloat needH = ceil(MAX(lineH, glyphH) + btSize * 0.10);
+        if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+            ((BTTimeLabel *)gHourLabel).btNeededHeight = needH;
+        }
+        // label 容器高度固定按 HGHT=500 最大值预留（+10% 余量 +0.2em），不随当前 HGHT 变化
+        CGFloat maxGlyphH = BTMaxGlyphHeight(btSize);
+        CGFloat labelH = ceil(maxGlyphH * 1.10 + btSize * 0.20);
+        // 顶部 y=btTopY 固定；水平中心 cx（label 宽=容器宽，x=cx-containerW/2）
+        CGFloat labelX = cx - containerW / 2.0;
+        gHourLabel.frame = CGRectMake(labelX, btTopY, containerW, labelH);
+        gHourLabel.clipsToBounds = NO;
         [gHourLabel setNeedsLayout];
         [gHourLabel layoutIfNeeded];
 
@@ -1700,12 +1740,12 @@ static void applyStyles(void) {
             lastBTKey = curKey;
             UIFont *cf = gHourLabel.font;
             writeLog([NSString stringWithFormat:
-                @"[BT-STYLE] on=%d HGHT=%.0f wdth=%.0f wght=%.0f size=%.0f cx=%.3f topY=%.0f color=%@ font=%@ lh=%.1f glyphH=%.1f glyphY=[%.1f,%.1f] asc=%.1f desc=%.1f labelH=%.1f labelFrame=%@ containerW=%.0f anchor=%@",
+                @"[BT-STYLE] on=%d HGHT=%.0f wdth=%.0f wght=%.0f size=%.0f cx=%.3f topY=%.0f color=%@ font=%@ lh=%.1f glyphH=%.1f glyphY=[%.1f,%.1f] needH=%.1f maxGlyphH=%.1f labelH=%.1f labelFrame=%@ containerW=%.0f anchor=%@",
                 btOn, btHeight, btWidth, btWeight, btSize, btCenterX, btTopY,
                 prefs[@"BTColorHex"] ?: @"FFFFFF",
                 vf ? [NSString stringWithFormat:@"%@ %.1f", vf.fontName, vf.pointSize] : @"SYSTEM-FALLBACK",
-                cf.lineHeight, glyphH, gMinY, gMaxY, cf.ascender, cf.descender,
-                labelH, NSStringFromCGRect(gHourLabel.frame), containerW,
+                cf.lineHeight, glyphH, gMinY, gMaxY, needH, maxGlyphH, labelH,
+                NSStringFromCGRect(gHourLabel.frame), containerW,
                 gAnchorView ? NSStringFromCGRect(gAnchorView.bounds) : @"nil"]);
         }
     }

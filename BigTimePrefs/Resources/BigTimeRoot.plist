@@ -46,7 +46,7 @@
 			<key>keyboardType</key>
 			<string>numbersAndPunctuation</string>
 			<key>footerText</key>
-			<string>拉长核心：100=原生，140~200 为推荐的 iOS26 修长效果（默认160）；数值越大越细长，最高500。已修复上下裁切，若高值时位置偏下可微调顶部Y。</string>
+			<string>拉长核心：100=原生，140~200 为推荐的 iOS26 修长效果（默认160），最高可拉到500。以顶部为基准向下拉长、顶部不动；容器已按500最大高度预留，任何数值都不会上下裁切。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -118,7 +118,7 @@
 			<key>keyboardType</key>
 			<string>numbersAndPunctuation</string>
 			<key>footerText</key>
-			<string>0.5=屏幕正中</string>
+			<string>水平中心比例，0.5=屏幕正中。以顶部中点为基准，字体变宽时向左右对称扩散；想整体左右移动可微调（0.1~0.9）。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -134,7 +134,7 @@
 			<key>keyboardType</key>
 			<string>numbersAndPunctuation</string>
 			<key>footerText</key>
-			<string>时间顶部距锁屏顶部的距离（pt），默认 118；位置不对时微调。</string>
+			<string>时间顶部距锁屏容器顶部的距离（pt），默认118。拉长时顶部固定在此位置、向下延伸；若高值时整体偏下可适当调小。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
