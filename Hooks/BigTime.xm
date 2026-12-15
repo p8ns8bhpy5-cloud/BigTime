@@ -2519,37 +2519,64 @@ static void BTShrinkPoll(void) {
         UIView *foundCard = nil;
         BOOL found = BTShrinkScanView(win, win, &top, &foundClass, &foundCard);
 
-        // 扫描“放大的音乐封面”：只扫锁屏 window（gContainer.window，真机为 SBCoverSheetWindow）。
-        // 绝不能遍历所有 window：壁纸窗口 _SBWallpaperSecureWindow 内有全屏 UIImageView(320x693)，
-        // v28 曾被“超大图片兜底”误判成封面，导致时间永久压到 100（拉长失效事故）；
-        // 主屏/控制中心/切换器/状态栏/键盘窗口同理必须排除。全屏专辑封面是锁屏内状态，就在本 window。
+        // 扫描“放大的音乐封面” + 紧凑态卡片封面锁定：遍历所有 scene window，
+        // 但严格跳过隐藏 window 与噪声 window（壁纸/主屏/控制中心/状态栏/键盘/切换器等）。
+        // 为什么不再只扫 gContainer.window：真机锁屏音乐封面 MRUArtworkView 通常在 SBCoverSheetWindow，
+        // 但不排除系统把音乐控件放在独立媒体 window；全 window 遍历 + 多重过滤可同时覆盖两种归属。
+        // v28 事故根因是“无差别超大 UIImageView 兜底 + 无 window 黑名单”，并非遍历本身；
+        // 现有防护：window 黑名单、视图噪声类、噪声祖先、fillsWindow 铺满排除、近方形、强类名/媒体容器，
+        // 壁纸窗口 _SBWallpaperSecureWindow 会被黑名单直接跳过，绝不可能再被误判成封面。
         UIView *bigArt = nil;
         UIWindow *bigArtWin = nil;
         NSString *bigArtClass = nil;
         CGFloat artW = 0, artH = 0;
         NSMutableArray *cands = [NSMutableArray array];
         NSMutableArray *bigShapes = [NSMutableArray array];
+        NSMutableArray *scanWins = [NSMutableArray array];
         BOOL artBig = NO;
-        BOOL artWinNoise = BTIsNoiseWindowClass(NSStringFromClass(win.class) ?: @"");
-        if (win && !artWinNoise) {
-            UIView *candView = nil; NSString *candClass = nil; CGFloat cw = 0, ch = 0;
-            NSMutableArray *c = [NSMutableArray array];
-            NSMutableArray *sh = [NSMutableArray array];
-            BOOL hit = BTShrinkScanArtwork(win, win, NO, &candView, &candClass, &cw, &ch, c, sh);
-            [cands addObjectsFromArray:c];
-            [bigShapes addObjectsFromArray:sh];
-            if (hit && candView) {
-                artBig = YES; bigArt = candView; bigArtWin = win;
-                bigArtClass = candClass; artW = cw; artH = ch;
-            }
-        }
 
         // 主路径：先在“音乐卡片”内锁定封面（紧凑小封面也锁），供 tick 持续跟踪放大。
         // 这样不依赖封面“已经变大”才被发现：紧凑态记住它的引用与基准尺寸，点放大后同一 view 变大即可识别。
         UIView *lockArt = nil; NSString *lockClass = nil;
-        CGFloat lockW = 0, lockH = 0; UIView *lockCard = nil;
-        if (win && !artWinNoise) {
-            BTShrinkLockArtworkInCard(win, &lockArt, &lockClass, &lockW, &lockH, &lockCard);
+        CGFloat lockW = 0, lockH = 0; UIView *lockCard = nil; UIWindow *lockWin = nil;
+
+        for (UIWindow *w in BTAllWindows()) {
+            if (!w || w.hidden || w.alpha <= 0.05 || !w.rootViewController.view) continue;
+            NSString *wcn = NSStringFromClass(w.class) ?: @"";
+            if (BTIsNoiseWindowClass(wcn)) continue;
+            [scanWins addObject:wcn];
+            BOOL isLockWin = (w == gContainer.window);
+
+            // ① 已放大的封面（大几何 + 强类名/媒体容器/锁屏几何兜底）
+            UIView *candView = nil; NSString *candClass = nil; CGFloat cw = 0, ch = 0;
+            NSMutableArray *c = [NSMutableArray array];
+            NSMutableArray *sh = [NSMutableArray array];
+            BOOL hit = BTShrinkScanArtwork(w, w, NO, &candView, &candClass, &cw, &ch, c, sh);
+            [cands addObjectsFromArray:c];
+            [bigShapes addObjectsFromArray:sh];
+            if (hit && candView) {
+                // 优先锁屏 window 的命中；同优先级取面积最大；非锁屏 window 仅在锁屏无命中时兜底
+                NSInteger oldPri = (bigArtWin == gContainer.window) ? 2 : 1;
+                NSInteger newPri = isLockWin ? 2 : 1;
+                if (!artBig || newPri > oldPri ||
+                    (newPri == oldPri && cw * ch > artW * artH)) {
+                    artBig = YES; bigArt = candView; bigArtWin = w;
+                    bigArtClass = candClass; artW = cw; artH = ch;
+                }
+            }
+
+            // ② 紧凑态卡片内小封面锁定（真机 MRUArtworkView 约 60pt 也锁），供 tick 跟踪放大
+            UIView *la = nil; NSString *lc = nil; CGFloat lw = 0, lh = 0; UIView *lcard = nil;
+            BTShrinkLockArtworkInCard(w, &la, &lc, &lw, &lh, &lcard);
+            if (la) {
+                NSInteger oldPri = (lockWin == gContainer.window) ? 2 : 1;
+                NSInteger newPri = isLockWin ? 2 : 1;
+                if (!lockArt || newPri > oldPri ||
+                    (newPri == oldPri && lw * lh > lockW * lockH)) {
+                    lockArt = la; lockClass = lc; lockW = lw; lockH = lh;
+                    lockCard = lcard; lockWin = w;
+                }
+            }
         }
 
         if (found && foundCard) {
@@ -2603,7 +2630,7 @@ static void BTShrinkPoll(void) {
             if (!keepTrack && lockArt) {
                 // 缓存失效但音乐卡片内有封面：锁定它（紧凑态），记录基准尺寸，交给 tick 持续跟踪
                 gArtworkView = lockArt;
-                gArtworkWin = win;
+                gArtworkWin = lockWin ?: win;   // 封面实际所在 window（可能是独立媒体 window）
                 gArtworkClass = lockClass;
                 gMusicCardView = lockCard;
                 gArtworkW = lockW; gArtworkH = lockH;
@@ -2662,12 +2689,15 @@ static void BTShrinkPoll(void) {
         // 封面诊断日志（每 2s 一条，无条件）：大封面命中 + 卡片锁定封面/基准 + 候选 + 媒体摘要 + 大形状
         if (now - gArtworkLastLog > 2.0) {
             gArtworkLastLog = now;
+            NSString *scanWinDesc = scanWins.count ? [scanWins componentsJoinedByString:@","] : @"(无)";
             writeLog([NSString stringWithFormat:
-                @"[ARTWORK-SCAN] big=%d hit=%@ %.0fx%.0f hitWin=%@ rootWin=%@ | lock=%@ %.0fx%.0f base=%.0fx%.0f card=%@ | candidates=[%@] | media=[%@] | bigShapes=[%@]",
+                @"[ARTWORK-SCAN] big=%d hit=%@ %.0fx%.0f hitWin=%@ rootWin=%@ scan=[%@] | lock=%@ %.0fx%.0f lockWin=%@ base=%.0fx%.0f card=%@ | candidates=[%@] | media=[%@] | bigShapes=[%@]",
                 artBig, bigArtClass ?: @"-", artW, artH,
                 bigArtWin ? NSStringFromClass(bigArtWin.class) : @"-",
                 win ? NSStringFromClass(win.class) : @"-",
+                scanWinDesc,
                 lockClass ?: @"-(无卡片封面)", lockW, lockH,
+                lockWin ? NSStringFromClass(lockWin.class) : @"-",
                 gArtworkBaseW, gArtworkBaseH,
                 lockCard ? NSStringFromClass(lockCard.class) : @"-",
                 cands.count ? [cands componentsJoinedByString:@" | "] : @"",
