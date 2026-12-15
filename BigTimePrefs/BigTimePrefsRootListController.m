@@ -244,6 +244,54 @@ static NSString *const kCtorMarkPath = @"/var/mobile/BigTime.ctor";
     [self bt_showAlertWithTitle:@"已清空" message:@"BigTime.log 已清空。"];
 }
 
+// 真机文件系统自检：检查所有候选注入路径的 dylib/plist 状态
+- (NSString *)bt_fsSelfCheck {
+    NSMutableString *s = [NSMutableString string];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *candidates = @[
+        @"/var/jb/Library/MobileSubstrate/DynamicLibraries/BigTime.dylib",
+        @"/var/jb/Library/MobileSubstrate/DynamicLibraries/BigTime.plist",
+        @"/var/jb/usr/lib/TweakInject/BigTime.dylib",
+        @"/var/jb/usr/lib/TweakInject/BigTime.plist",
+        @"/Library/MobileSubstrate/DynamicLibraries/BigTime.dylib",
+        @"/Library/MobileSubstrate/DynamicLibraries/BigTime.plist",
+    ];
+    for (NSString *p in candidates) {
+        NSDictionary *attr = [fm attributesOfItemAtPath:p error:nil];
+        if (attr) {
+            BOOL isDir = [attr[NSFileType] isEqualToString:NSFileTypeDirectory];
+            NSString *type = isDir ? @"目录" : @"文件";
+            NSNumber *size = attr[NSFileSize] ?: @0;
+            NSString *perm = [NSString stringWithFormat:@"%o", [attr[NSFilePosixPermissions] unsignedShortValue]];
+            NSString *link = @"";
+            if ([fm fileExistsAtPath:p]) {
+                NSDictionary *la = [fm attributesOfItemAtPath:p error:nil];
+                if ([la[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) {
+                    NSString *target = [fm destinationOfSymbolicLinkAtPath:p error:nil];
+                    link = [NSString stringWithFormat:@" -> %@", target ?: @"?"];
+                }
+            }
+            [s appendFormat:@"✓ %@ %@ (%@B, perm=%@)%@\n", type, p, size, perm, link];
+        } else {
+            [s appendFormat:@"✗ 缺失 %@\n", p];
+        }
+    }
+    // 检查两个注入目录是否为符号链接
+    for (NSString *d in @[@"/var/jb/usr/lib/TweakInject",
+                          @"/var/jb/Library/MobileSubstrate/DynamicLibraries"]) {
+        NSDictionary *a = [fm attributesOfItemAtPath:d error:nil];
+        if ([a[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) {
+            NSString *t = [fm destinationOfSymbolicLinkAtPath:d error:nil];
+            [s appendFormat:@"⇄ 目录 %@ 是符号链接 -> %@\n", d, t ?: @"?"];
+        } else if (a) {
+            [s appendFormat:@"• 目录 %@ 是真实目录\n", d];
+        } else {
+            [s appendFormat:@"✗ 目录不存在 %@\n", d];
+        }
+    }
+    return s;
+}
+
 // 直接在面板里查看诊断日志（ctor 注入标记 + 安装日志 + 运行日志），方便截图/复制反馈
 - (void)bt_viewLog:(id)sender {
     @try {
@@ -254,26 +302,29 @@ static NSString *const kCtorMarkPath = @"/var/mobile/BigTime.ctor";
                                                     encoding:NSUTF8StringEncoding error:nil];
         NSString *run = [NSString stringWithContentsOfFile:kLogPath
                                                 encoding:NSUTF8StringEncoding error:nil];
+        NSString *fs = [self bt_fsSelfCheck];
         [all appendString:@"===== ① 注入标记 BigTime.ctor（最关键）=====\n"];
         [all appendString:ctor.length ? ctor : @"（无：dylib 从未被 SpringBoard 加载！）\n"];
-        [all appendString:@"\n===== ② 安装日志 BigTime.install.log =====\n"];
-        [all appendString:install.length ? install : @"（无：postinst 可能未执行）\n"];
-        [all appendString:@"\n===== ③ 运行日志 BigTime.log =====\n"];
-        [all appendString:run.length ? run : @"（无：ctor 之后的运行日志为空）\n"];
+        [all appendString:@"\n===== ② 真机文件自检 =====\n"];
+        [all appendString:fs];
+        [all appendString:@"\n===== ③ 安装日志 BigTime.install.log =====\n"];
+        [all appendString:install.length ? install : @"（无）\n"];
+        [all appendString:@"\n===== ④ 运行日志 BigTime.log =====\n"];
+        [all appendString:run.length ? run : @"（无）\n"];
 
         // 弹窗只显示精简摘要（UIAlertController 的 message 有长度限制，长文本用复制）
         NSMutableString *summary = [NSMutableString string];
         [summary appendFormat:@"① 注入标记：%@\n", ctor.length ? @"有（dylib 已加载）" : @"无（dylib 未注入）"];
         if (ctor.length) {
-            // 摘出 selfPath / proc 关键行
             for (NSString *line in [ctor componentsSeparatedByString:@"\n"]) {
                 if ([line hasPrefix:@"selfPath="] || [line hasPrefix:@"proc="]) {
                     [summary appendFormat:@"   %@\n", line];
                 }
             }
         }
-        [summary appendFormat:@"② 安装日志：%@\n", install.length ? @"有" : @"无"];
-        [summary appendFormat:@"③ 运行日志：%@\n", run.length ? @"有" : @"无"];
+        [summary appendFormat:@"② 文件自检：\n%@", fs];
+        [summary appendFormat:@"③ 安装日志：%@\n", install.length ? @"有" : @"无"];
+        [summary appendFormat:@"④ 运行日志：%@\n", run.length ? @"有" : @"无"];
         [summary appendString:@"\n点「复制全部」把完整日志发给开发者。"];
 
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"诊断日志"
