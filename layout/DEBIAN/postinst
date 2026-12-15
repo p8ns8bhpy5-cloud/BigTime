@@ -1,0 +1,64 @@
+#!/bin/sh
+# BigTime（刘海大字时钟）安装后脚本
+# 只注入 SpringBoard（锁屏大时钟 + 通知列表），不涉及守护进程。
+# 故意不 killall SpringBoard：Sileo 安装完成后提示“注销/Respring”，用户手动注销一次加载新 dylib。
+# 任何一步失败都不阻塞安装（最后 exit 0）。
+#
+# 安装布局（与同机 iPhone13/iOS17/NathanLR+ElleKit 验证过的普通 SB tweak 一致）：
+#   deb 实体放在传统目录 /var/jb/Library/MobileSubstrate/DynamicLibraries/
+#   本脚本把同一份 dylib+filter+内置字体复制到 NathanLR/ElleKit 实际扫描的
+#   /var/jb/usr/lib/TweakInject/。不在 data.tar 硬编码 TweakInject 深层文件（历史事故）。
+#   dylib 内 flock 单例锁保证两个目录都被扫描时只装配一个实例。
+
+JBROOT=""
+for c in /var/jb ""; do
+    if [ -d "$c/Library/MobileSubstrate/DynamicLibraries" ] || [ -d "$c/usr/lib/TweakInject" ]; then
+        JBROOT="$c"
+        break
+    fi
+done
+
+if [ -n "$JBROOT" ]; then
+    DL="$JBROOT/Library/MobileSubstrate/DynamicLibraries"
+    TI="$JBROOT/usr/lib/TweakInject"
+
+    chmod 0755 "$DL/BigTime.dylib" 2>/dev/null || true
+    chmod 0644 "$DL/BigTime.plist" 2>/dev/null || true
+    chmod 0644 "$DL/axs66.otf" 2>/dev/null || true
+
+    if [ -d "$DL" ]; then
+        mkdir -p "$TI" 2>/dev/null || true
+        if [ -d "$TI" ]; then
+            for f in "$DL/BigTime.dylib" "$DL/BigTime.plist" "$DL/axs66.otf"; do
+                [ -f "$f" ] || continue
+                cp -f "$f" "$TI/" 2>/dev/null || true
+                case "$(basename "$f")" in
+                    *.dylib) chmod 0755 "$TI/$(basename "$f")" 2>/dev/null || true ;;
+                    *)       chmod 0644 "$TI/$(basename "$f")" 2>/dev/null || true ;;
+                esac
+            done
+        fi
+    fi
+fi
+
+# 自定义字体库目录（SB tweak 与设置面板均以 mobile 运行，共用）。
+FONT_DIR="/var/mobile/BigTime/Fonts"
+mkdir -p "$FONT_DIR" 2>/dev/null || true
+chown mobile:mobile /var/mobile/BigTime "$FONT_DIR" 2>/dev/null || \
+    chown 501:501 /var/mobile/BigTime "$FONT_DIR" 2>/dev/null || true
+chmod 0777 /var/mobile/BigTime "$FONT_DIR" 2>/dev/null || true
+
+# 首次安装把内置 axs66.otf 复制到字体库，面板“选择字体”里直接可见；已存在则不覆盖用户文件。
+if [ -n "$JBROOT" ]; then
+    for src in "$JBROOT/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
+               "$JBROOT/usr/lib/TweakInject/axs66.otf"; do
+        if [ -f "$src" ] && [ ! -f "$FONT_DIR/axs66.otf" ]; then
+            cp -f "$src" "$FONT_DIR/axs66.otf" 2>/dev/null || true
+            chmod 0666 "$FONT_DIR/axs66.otf" 2>/dev/null || true
+            chown mobile:mobile "$FONT_DIR/axs66.otf" 2>/dev/null || true
+            break
+        fi
+    done
+fi
+
+exit 0

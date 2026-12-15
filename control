@@ -1,0 +1,9 @@
+Package: com.xiaoyu.bigtime
+Name: 刘海大字时钟 (BigTime)
+Version: 1.0.0-1
+Architecture: iphoneos-arm64
+Description: 锁屏大时钟可变字体（拉长/拉宽/粗细）+ 通知上滑回缩，无玻璃效果
+Maintainer: 小鱼 <xiaoyu@example.com>
+Author: 小鱼 <xiaoyu@example.com>
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000) | ellekit (>= 0.1), preferenceloader

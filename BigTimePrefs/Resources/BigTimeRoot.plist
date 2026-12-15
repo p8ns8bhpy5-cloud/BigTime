@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>items</key>
+	<array>
+		<!-- 顶部说明 -->
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>刘海大字时钟</string>
+			<key>footerText</key><string>用 axs66 可变字体让锁屏时间拉长、调粗细；通知上滑时字体平滑回缩。无玻璃/模糊效果。改完即时生效，无需注销。</string>
+		</dict>
+
+		<!-- 总开关 -->
+		<dict>
+			<key>cell</key><string>PSSwitchCell</string>
+			<key>default</key><true/>
+			<key>key</key><string>Enabled</string>
+			<key>label</key><string>启用大字时钟</string>
+			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+		</dict>
+
+		<!-- 字体分组 -->
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>字体形态</string>
+			<key>footerText</key><string>拉长对应字体高度轴（100=默认，越大越修长）；宽度对应字宽轴（60=最窄，100=默认最宽，该字体物理上不能超过 100）；粗细对应字重轴。</string>
+		</dict>
+
+		<!-- 拉长 HGHT 100-500 -->
+		<dict>
+			<key>cell</key><string>PSSliderCell</string>
+			<key>default</key><real>100</real>
+			<key>key</key><string>Height</string>
+			<key>label</key><string>拉长（高度）</string>
+			<key>min</key><real>100</real>
+			<key>max</key><real>500</real>
+			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+		</dict>
+
+		<!-- 宽度 wdth 60-100 -->
+		<dict>
+			<key>cell</key><string>PSSliderCell</string>
+			<key>default</key><real>100</real>
+			<key>key</key><string>Width</string>
+			<key>label</key><string>宽度（越小越窄）</string>
+			<key>min</key><real>60</real>
+			<key>max</key><real>100</real>
+			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+		</dict>
+
+		<!-- 粗细 wght 1-1000 -->
+		<dict>
+			<key>cell</key><string>PSSliderCell</string>
+			<key>default</key><real>400</real>
+			<key>key</key><string>Weight</string>
+			<key>label</key><string>粗细（字重）</string>
+			<key>min</key><real>1</real>
+			<key>max</key><real>1000</real>
+			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+		</dict>
+
+		<!-- 通知回缩分组 -->
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>通知上滑回缩</string>
+			<key>footerText</key><string>锁屏有通知出现或上滑时，时间字体自动回缩到下方设定的高度；通知消失后恢复。</string>
+		</dict>
+
+		<dict>
+			<key>cell</key><string>PSSwitchCell</string>
+			<key>default</key><true/>
+			<key>key</key><string>ShrinkEnabled</string>
+			<key>label</key><string>启用通知回缩</string>
+			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+		</dict>
+
+		<dict>
+			<key>cell</key><string>PSSliderCell</string>
+			<key>default</key><real>100</real>
+			<key>key</key><string>ShrinkHeight</string>
+			<key>label</key><string>回缩后高度</string>
+			<key>min</key><real>100</real>
+			<key>max</key><real>500</real>
+			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+		</dict>
+
+		<!-- 字体选择/导入分组 -->
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>字体文件</string>
+			<key>footerText</key><string>默认使用内置 axs66 可变字体。可从“文件”App 导入 .ttf/.otf/.ttc，再点“选择字体”切换；字体库目录 /var/mobile/BigTime/Fonts。</string>
+		</dict>
+
+		<dict>
+			<key>cell</key><string>PSButtonCell</string>
+			<key>label</key><string>选择字体</string>
+			<key>action</key><string>bt_pickFont:</string>
+			<key>fontKey</key><string>FontFile</string>
+			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+		</dict>
+
+		<dict>
+			<key>cell</key><string>PSButtonCell</string>
+			<key>label</key><string>导入字体（文件 App）</string>
+			<key>action</key><string>bt_importFont:</string>
+		</dict>
+
+		<dict>
+			<key>cell</key><string>PSButtonCell</string>
+			<key>label</key><string>刷新字体列表</string>
+			<key>action</key><string>bt_refreshFonts:</string>
+		</dict>
+
+		<!-- 日志 -->
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>诊断</string>
+		</dict>
+
+		<dict>
+			<key>cell</key><string>PSButtonCell</string>
+			<key>label</key><string>复制日志路径</string>
+			<key>action</key><string>bt_copyLogPath:</string>
+		</dict>
+
+		<dict>
+			<key>cell</key><string>PSButtonCell</string>
+			<key>label</key><string>清空日志</string>
+			<key>action</key><string>bt_clearLog:</string>
+		</dict>
+	</array>
+</dict>
+</plist>
