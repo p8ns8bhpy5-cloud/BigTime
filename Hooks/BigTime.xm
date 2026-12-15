@@ -1979,11 +1979,17 @@ static BOOL BTShrinkScanArtwork(UIView *view, UIWindow *win, BOOL inMedia,
 }
 
 // dump 整个 window 视图树（限节点数/长度），放大瞬间写入日志，供漏检时一次定位真实类名与层级。
+// 用迭代栈而非递归 block：避免 block 自捕获在 -Werror 下报 “variable is null when captured”。
 static NSString *BTDumpViewTree(UIView *root, NSUInteger maxNodes) {
     NSMutableString *s = [NSMutableString string];
-    __block NSUInteger n = 0;
-    void (^walk)(UIView *, NSUInteger) = ^(UIView *v, NSUInteger depth) {
-        if (!v || n >= maxNodes || s.length > 2400) return;
+    if (!root) return s;
+    NSMutableArray<NSArray *> *stack = [NSMutableArray arrayWithObject:@[root, @(0)]];
+    NSUInteger n = 0;
+    while (stack.count > 0 && n < maxNodes && s.length <= 2400) {
+        NSArray *top = stack.lastObject;
+        [stack removeLastObject];
+        UIView *v = top[0];
+        NSUInteger depth = [top[1] unsignedIntegerValue];
         n++;
         CGRect wr = v.window ? [v convertRect:v.bounds toView:v.window] : v.frame;
         NSString *pad = [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0];
@@ -1991,9 +1997,12 @@ static NSString *BTDumpViewTree(UIView *root, NSUInteger maxNodes) {
             pad, NSStringFromClass(v.class), wr.size.width, wr.size.height,
             wr.origin.x, wr.origin.y,
             v.hidden ? @" HID" : @"", (v.alpha < 0.05) ? @" INVIS" : @""];
-        for (UIView *sub in v.subviews) walk(sub, depth + 1);
-    };
-    walk(root, 0);
+        // 子视图逆序入栈，保证按原顺序深度优先输出
+        NSArray<UIView *> *subs = v.subviews;
+        for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--) {
+            [stack addObject:@[subs[i], @(depth + 1)]];
+        }
+    }
     return s;
 }
 
