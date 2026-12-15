@@ -1,77 +1,26 @@
 #!/bin/sh
-# BigTime postinst（v11 极简版，对齐真机稳定的 com.axs.bigtime）：
-#   - dylib + filter 由 dpkg 直接解压到 /var/jb/Library/MobileSubstrate/DynamicLibraries/
-#     （参考插件 com.axs.bigtime 只放这里、无 postinst，在同机 NathanLR 上稳定注入）；
-#   - 不再做 TweakInject 运行时复制（旧版 cp 覆盖正在被 mmap 的 dylib 会失败，
-#     反而让 TweakInject 残留旧副本，造成“装了新版却跑旧 dylib”）；
-#   - 本脚本只负责字体库目录与权限，任何一步失败都不阻塞安装。
+# BigTime postinst（v13 极简版）
+# 关键教训：真机 v11 安装时出现“postinst 运行阶段 DynamicLibraries/BigTime.dylib 不存在”，
+# 且参考插件 com.axs.bigtime 无 postinst、仅靠 dpkg 解压到 DynamicLibraries 即稳定注入。
+# 因此本脚本【绝不】删除/移动/复制 dylib 与 filter，避免任何时机问题导致文件丢失。
+# 只做一件事：建好字体库目录并放开权限（目录不存在时才建，失败不阻塞）。
 
 FONT_DIR="/var/mobile/BigTime/Fonts"
-INSTALL_LOG="/var/mobile/BigTime.install.log"
-
-log() { echo "[$(date '+%m-%d %H:%M:%S')] $*" >> "$INSTALL_LOG" 2>/dev/null || true; }
-
-log "===== BigTime postinst(v11) 开始 ====="
-
-# 字体库目录（面板导入字体 + 内置 axs66）
 mkdir -p "$FONT_DIR" 2>/dev/null || true
 chown -R mobile:mobile /var/mobile/BigTime 2>/dev/null || \
     chown 501:501 /var/mobile/BigTime 2>/dev/null || true
 chmod 777 /var/mobile/BigTime /var/mobile/BigTime/Fonts 2>/dev/null || true
 
-# 内置字体从 deb 实体目录复制到字体库（供面板枚举/注册）
+# 内置字体复制到字体库（仅当源文件确实存在；失败静默，不影响注入）
 SRC_FONT="/var/jb/Library/MobileSubstrate/DynamicLibraries/axs66.otf"
 if [ -f "$SRC_FONT" ]; then
     cp -f "$SRC_FONT" "$FONT_DIR/axs66.otf" 2>/dev/null || true
     chmod 666 "$FONT_DIR/axs66.otf" 2>/dev/null || true
-    log "内置字体已就位: $FONT_DIR/axs66.otf"
-else
-    log "提示：未找到内置字体 $SRC_FONT（不影响注入）"
 fi
 
-# 面板 bundle / 入口权限
+# 面板 bundle 权限兜底（不碰 dylib）
 chmod 755 /var/jb/Library/PreferenceBundles/BigTimePrefs.bundle 2>/dev/null || true
 find /var/jb/Library/PreferenceBundles/BigTimePrefs.bundle -type f -exec chmod 644 {} \; 2>/dev/null || true
 chmod 644 /var/jb/Library/PreferenceLoader/Preferences/BigTimePrefs.plist 2>/dev/null || true
-
-# 关键：确保 DynamicLibraries 里的 dylib/filter 权限正确（dpkg 已按 755/644 解压，这里兜底）
-chmod 755 /var/jb/Library/MobileSubstrate/DynamicLibraries/BigTime.dylib 2>/dev/null || true
-chmod 644 /var/jb/Library/MobileSubstrate/DynamicLibraries/BigTime.plist 2>/dev/null || true
-
-# 双目录同步（兼容 NathanLR 不同版本扫描 DynamicLibraries 或 TweakInject）。
-# 参考插件只放 DynamicLibraries 即可工作；这里额外把同一份文件同步到 TweakInject，
-# 用“先 unlink 再 cp”避免覆盖正在被 mmap 的 dylib 失败，并完整记录错误。
-SRC_DL="/var/jb/Library/MobileSubstrate/DynamicLibraries"
-for D in /var/jb/usr/lib/TweakInject; do
-    mkdir -p "$D" 2>/dev/null || true
-    [ -d "$D" ] || { log "TweakInject 目录不可用: $D"; continue; }
-    if [ -L "$D" ]; then log "$D 是符号链接 -> $(readlink "$D" 2>/dev/null)（与 DynamicLibraries 同源，无需复制）"; continue; fi
-    for f in BigTime.dylib BigTime.plist; do
-        [ -f "$SRC_DL/$f" ] || continue
-        rm -f "$D/$f" 2>/dev/null || true
-        ERR=$(cp -f "$SRC_DL/$f" "$D/$f" 2>&1)
-        if [ -f "$D/$f" ]; then
-            log "同步 $f -> $D OK ($(stat -f%z "$D/$f" 2>/dev/null || stat -c%s "$D/$f" 2>/dev/null) 字节)"
-        else
-            log "同步 $f -> $D 失败: $ERR"
-        fi
-    done
-done
-
-# 记录 deb 实体指纹，便于真机核对“装的是不是这一版”
-if [ -f /var/jb/Library/MobileSubstrate/DynamicLibraries/BigTime.dylib ]; then
-    log "DynamicLibraries/BigTime.dylib 大小=$(stat -f%z /var/jb/Library/MobileSubstrate/DynamicLibraries/BigTime.dylib 2>/dev/null || stat -c%s /var/jb/Library/MobileSubstrate/DynamicLibraries/BigTime.dylib 2>/dev/null)"
-fi
-# 记录两个可能扫描目录的现状（只记录，不复制）
-for D in /var/jb/Library/MobileSubstrate/DynamicLibraries /var/jb/usr/lib/TweakInject; do
-    if [ -d "$D" ]; then
-        log "目录 $D 含 BigTime: $(ls -1 "$D" 2>/dev/null | grep -i BigTime | tr '\n' ' ')"
-    fi
-done
-
-# 清理旧单例锁
-rm -f /var/mobile/Library/BigTime.singleton.lock 2>/dev/null || true
-chmod 666 "$INSTALL_LOG" 2>/dev/null || true
-log "===== postinst 结束（请手动注销 SpringBoard）====="
 
 exit 0

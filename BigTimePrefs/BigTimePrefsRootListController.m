@@ -246,37 +246,50 @@ static NSString *const kCtorMarkPath = @"/var/mobile/BigTime.ctor";
 
 // 直接在面板里查看诊断日志（ctor 注入标记 + 安装日志 + 运行日志），方便截图/复制反馈
 - (void)bt_viewLog:(id)sender {
-    NSMutableString *all = [NSMutableString string];
-    NSString *ctor = [NSString stringWithContentsOfFile:kCtorMarkPath
-                                              encoding:NSUTF8StringEncoding error:nil];
-    NSString *install = [NSString stringWithContentsOfFile:kInstallLogPath
+    @try {
+        NSMutableString *all = [NSMutableString string];
+        NSString *ctor = [NSString stringWithContentsOfFile:kCtorMarkPath
+                                                  encoding:NSUTF8StringEncoding error:nil];
+        NSString *install = [NSString stringWithContentsOfFile:kInstallLogPath
+                                                    encoding:NSUTF8StringEncoding error:nil];
+        NSString *run = [NSString stringWithContentsOfFile:kLogPath
                                                 encoding:NSUTF8StringEncoding error:nil];
-    NSString *run = [NSString stringWithContentsOfFile:kLogPath
-                                            encoding:NSUTF8StringEncoding error:nil];
-    [all appendString:@"===== ① 注入标记 BigTime.ctor（最关键）=====\n"];
-    [all appendString:ctor.length ? ctor : @"（无：dylib 从未被 SpringBoard 加载！）\n"];
-    [all appendString:@"\n===== ② 安装日志 BigTime.install.log =====\n"];
-    [all appendString:install.length ? install : @"（无：postinst 可能未执行）\n"];
-    [all appendString:@"\n===== ③ 运行日志 BigTime.log =====\n"];
-    [all appendString:run.length ? run : @"（无：ctor 之后的运行日志为空）\n"];
+        [all appendString:@"===== ① 注入标记 BigTime.ctor（最关键）=====\n"];
+        [all appendString:ctor.length ? ctor : @"（无：dylib 从未被 SpringBoard 加载！）\n"];
+        [all appendString:@"\n===== ② 安装日志 BigTime.install.log =====\n"];
+        [all appendString:install.length ? install : @"（无：postinst 可能未执行）\n"];
+        [all appendString:@"\n===== ③ 运行日志 BigTime.log =====\n"];
+        [all appendString:run.length ? run : @"（无：ctor 之后的运行日志为空）\n"];
 
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"诊断日志"
-                                                               message:nil
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(0, 0, 270, 320)];
-    tv.editable = NO;
-    tv.font = [UIFont systemFontOfSize:11];
-    tv.text = all;
-    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [ac setValue:tv forKey:@"contentViewController"];
+        // 弹窗只显示精简摘要（UIAlertController 的 message 有长度限制，长文本用复制）
+        NSMutableString *summary = [NSMutableString string];
+        [summary appendFormat:@"① 注入标记：%@\n", ctor.length ? @"有（dylib 已加载）" : @"无（dylib 未注入）"];
+        if (ctor.length) {
+            // 摘出 selfPath / proc 关键行
+            for (NSString *line in [ctor componentsSeparatedByString:@"\n"]) {
+                if ([line hasPrefix:@"selfPath="] || [line hasPrefix:@"proc="]) {
+                    [summary appendFormat:@"   %@\n", line];
+                }
+            }
+        }
+        [summary appendFormat:@"② 安装日志：%@\n", install.length ? @"有" : @"无"];
+        [summary appendFormat:@"③ 运行日志：%@\n", run.length ? @"有" : @"无"];
+        [summary appendString:@"\n点「复制全部」把完整日志发给开发者。"];
 
-    [ac addAction:[UIAlertAction actionWithTitle:@"复制全部"
-                                           style:UIAlertActionStyleDefault
-                                         handler:^(UIAlertAction *a) {
-        [UIPasteboard generalPasteboard].string = all;
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"诊断日志"
+                                                                   message:summary
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"复制全部"
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *a) {
+            [UIPasteboard generalPasteboard].string = all;
+            [self bt_showAlertWithTitle:@"已复制完整日志" message:@"可直接粘贴发送给开发者。"];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
+    } @catch (NSException *e) {
+        [self bt_showAlertWithTitle:@"诊断读取失败" message:e.reason ?: @"未知错误，请改用 Filza 查看 /var/mobile/BigTime.ctor"];
+    }
 }
 
 #pragma mark - 提示
