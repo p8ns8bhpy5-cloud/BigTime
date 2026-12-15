@@ -669,12 +669,15 @@ static CGFloat        gShrinkCardTop = CGFLOAT_MAX;
 
 // 音乐封面“点击放大”态（iOS17 锁屏点封面后封面变成大方形/全屏，时间直接缩到最短轴）。
 // 与卡片碰撞连续回缩是两个独立触发：大封面态优先级最高，目标固定为 gShrinkHeight（默认100）。
-static __weak UIView  *gArtworkView = nil;     // 命中的大封面视图（弱引用，每帧读实时尺寸）
+static __weak UIView  *gArtworkView = nil;     // 锁定的封面视图（紧凑态即锁定，弱引用，每帧读实时尺寸）
 static __weak UIWindow *gArtworkWin = nil;
+static __weak UIView  *gMusicCardView = nil;   // 封面所在的音乐卡片（诊断/上下文，弱引用）
 static NSString      *gArtworkClass = nil;
 static BOOL           gArtworkBig = NO;       // 当前是否处于“大封面”态
-static CGFloat        gArtworkW = 0.0;        // 最近一次封面 window 宽度（诊断）
-static CGFloat        gArtworkH = 0.0;        // 最近一次封面 window 高度（诊断）
+static CGFloat        gArtworkW = 0.0;        // 最近一次封面宽度（诊断）
+static CGFloat        gArtworkH = 0.0;        // 最近一次封面高度（诊断）
+static CGFloat        gArtworkBaseW = 0.0;    // 卡片内封面紧凑态基准宽（首次锁定/回落到小尺寸时记录）
+static CGFloat        gArtworkBaseH = 0.0;    // 卡片内封面紧凑态基准高
 static NSTimeInterval gArtworkLastLog = 0;    // 封面候选诊断日志节流
 static NSTimeInterval gArtworkLastDump = 0;   // 放大态视图树 dump 节流（每次进入放大态 dump 一次）
 static BOOL           gArtworkWasBig = NO;    // 上一轮是否处于大封面态（用于 EXPAND/COLLAPSE 边沿事件）
@@ -1980,6 +1983,23 @@ static BOOL BTArtworkLooksBig(CGFloat w, CGFloat h, CGFloat screenW, CGFloat scr
     return NO;
 }
 
+// 视图在 window 坐标系中的“实际显示尺寸”：兼容“直接改 bounds”和“transform 缩放”两种放大实现。
+// 系统点封面放大时可能只对封面做 transform scale（bounds 仍停在 60），只看 bounds 会漏检；
+// convertRect:toView: 会累积整棵层级的 transform，取它与 bounds 的较大者即视觉尺寸。
+static void BTVisualSizeInWindow(UIView *v, UIWindow *win, CGFloat *outW, CGFloat *outH) {
+    CGFloat bw = v.bounds.size.width, bh = v.bounds.size.height;
+    CGFloat vw = bw, vh = bh;
+    if (win && v.window) {
+        CGRect r = [v convertRect:v.bounds toView:win];
+        if (r.size.width > 0.0 && r.size.height > 0.0) {
+            vw = r.size.width;
+            vh = r.size.height;
+        }
+    }
+    if (outW) *outW = MAX(bw, vw);
+    if (outH) *outH = MAX(bh, vh);
+}
+
 // 递归扫描“放大的音乐封面”（只在锁屏 window 内调用，绝不遍历壁纸等其它 window）。
 // 不依赖单一私有类名（iOS17 各版本类名可能变化），用多信号：
 //   ① 类名含 Artwork/AlbumArt/ArtView/CoverView（强信号，近方形且不铺满）；
@@ -2006,9 +2026,14 @@ static BOOL BTShrinkScanArtwork(UIView *view, UIWindow *win, BOOL inMedia,
 
     BOOL big = NO;
     if (!view.hidden && view.alpha > 0.05 && view.window) {
-        // 自身尺寸（bounds），避免 transform 缩放/坐标转换造成的误判
+        // 判定尺寸用“视觉尺寸”（bounds 与 transform/层级变换后的 window 坐标矩形取大），
+        // 兼容系统用 transform scale 放大封面（bounds 不变）的情况；r 仍用于记录坐标。
         CGFloat w = view.bounds.size.width, h = view.bounds.size.height;
         CGRect r = [view convertRect:view.bounds toView:win];
+        if (r.size.width > 0.0 && r.size.height > 0.0) {
+            w = MAX(w, r.size.width);
+            h = MAX(h, r.size.height);
+        }
         CGFloat screenW = win.bounds.size.width > 0 ? win.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
         CGFloat screenH = win.bounds.size.height > 0 ? win.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
         BOOL looksBig = BTArtworkLooksBig(w, h, screenW, screenH);
@@ -2067,6 +2092,101 @@ static BOOL BTShrinkScanArtwork(UIView *view, UIWindow *win, BOOL inMedia,
                                 outCandidates, outBigShapes)) big = YES;
     }
     return big;
+}
+
+// 音乐卡片容器类（比 BTIsMediaContainerClass 更严格：不含 Artwork 自身，用于定位“卡片”而非封面）。
+static BOOL BTIsMusicCardClass(NSString *cn) {
+    return [cn containsString:@"Platter"] || [cn containsString:@"MediaControls"] ||
+           [cn containsString:@"NowPlaying"] || [cn containsString:@"PlayingView"] ||
+           [cn containsString:@"MediaPlayer"] || [cn containsString:@"MediaItem"] ||
+           [cn containsString:@"MRU"] || [cn containsString:@"Music"];
+}
+
+// 严格“音乐播放上下文”：祖先链含音乐播放器专属类（MRU=MediaRemoteUI / MediaControls / NowPlaying 等）。
+// 注意不能只认 Platter——iOS17 通知卡也用 PLPlatterView，否则通知里的应用图标会被误当成封面。
+static BOOL BTViewHasMusicContext(UIView *v) {
+    UIView *p = v.superview;
+    int depth = 0;
+    while (p && depth < 28) {
+        NSString *cn = NSStringFromClass(p.class) ?: @"";
+        if ([cn containsString:@"MRU"] || [cn containsString:@"MediaControls"] ||
+            [cn containsString:@"NowPlaying"] || [cn containsString:@"PlayingView"] ||
+            [cn containsString:@"MediaPlayer"] || [cn containsString:@"MediaItem"]) return YES;
+        p = p.superview;
+        depth++;
+    }
+    return NO;
+}
+
+// 找封面最近的音乐卡片容器（诊断用）。
+static UIView *BTFindMusicCardAncestor(UIView *v) {
+    UIView *p = v.superview;
+    int depth = 0;
+    while (p && depth < 28) {
+        if (BTIsMusicCardClass(NSStringFromClass(p.class) ?: @"")) return p;
+        p = p.superview;
+        depth++;
+    }
+    return nil;
+}
+
+// 递归：在锁屏 window 内定位音乐卡片并锁定其封面（紧凑小封面也锁定，供 tick 持续跟踪放大）。
+// 与 BTShrinkScanArtwork 的区别：后者只在封面“已变大”时命中；本函数在紧凑态就锁定卡片内封面，
+// 这样点封面放大（同一 view 改 frame，或被系统移到全屏容器）时，tick 都能凭弱引用/基准尺寸识别。
+// 识别双保险：① 强封面类名（MRUArtworkView/AlbumArt/CoverView，通知图标不会叫这些）；
+//             ② 媒体容器内近方形 UIImageView 且祖先有严格音乐上下文（排除通知应用图标）。
+static BOOL BTShrinkLockArtworkRec(UIView *view,
+                                   UIView **outArt, NSString **outClass,
+                                   CGFloat *outW, CGFloat *outH, UIView **outCard) {
+    if (!view) return NO;
+    NSString *cn = NSStringFromClass(view.class) ?: @"";
+    BOOL found = NO;
+    if (!BTIsArtworkNoiseClass(cn) && view.window && !view.hidden && view.alpha > 0.05) {
+        CGFloat w = view.bounds.size.width, h = view.bounds.size.height;
+        if (w >= 28.0 && h >= 28.0 && w <= 360.0 && h <= 360.0) {
+            BOOL nameArt = [cn containsString:@"Artwork"] || [cn containsString:@"AlbumArt"] ||
+                           [cn containsString:@"CoverView"] || [cn containsString:@"ArtView"];
+            BOOL isImg = [view isKindOfClass:[UIImageView class]];
+            CGFloat ratio = w / MAX(h, 1.0);
+            BOOL squareish = (ratio >= 0.58 && ratio <= 1.75);
+            BOOL musicCtx = BTViewHasMusicContext(view);
+            BOOL isCover = (nameArt && squareish) ||
+                           (isImg && squareish && w >= 44.0 && musicCtx);
+            if (isCover) {
+                CGFloat area = w * h;
+                BOOL curName = *outClass && ([*outClass containsString:@"Artwork"] ||
+                                             [*outClass containsString:@"AlbumArt"] ||
+                                             [*outClass containsString:@"CoverView"]);
+                BOOL replace = NO;
+                if (!*outArt) replace = YES;
+                else if (nameArt && !curName) replace = YES;
+                else if (nameArt == curName && area > (*outW * *outH)) replace = YES;
+                if (replace) {
+                    *outArt = view;
+                    if (outClass) *outClass = cn;
+                    if (outW) *outW = w;
+                    if (outH) *outH = h;
+                    if (outCard) *outCard = BTFindMusicCardAncestor(view);
+                    found = YES;
+                }
+            }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (BTShrinkLockArtworkRec(sub, outArt, outClass, outW, outH, outCard)) found = YES;
+    }
+    return found;
+}
+
+static BOOL BTShrinkLockArtworkInCard(UIView *root,
+                                      UIView **outArt, NSString **outClass,
+                                      CGFloat *outW, CGFloat *outH, UIView **outCard) {
+    if (outArt) *outArt = nil;
+    if (outClass) *outClass = nil;
+    if (outW) *outW = 0;
+    if (outH) *outH = 0;
+    if (outCard) *outCard = nil;
+    return BTShrinkLockArtworkRec(root, outArt, outClass, outW, outH, outCard);
 }
 
 // dump 整个 window 视图树（限节点数/长度），放大瞬间写入日志，供漏检时一次定位真实类名与层级。
@@ -2244,8 +2364,8 @@ static void BTShrinkTick(CADisplayLink *link) {
             // 双保险：缓存视图若落在壁纸/主屏/控制中心/状态栏/键盘等非锁屏 window，一律不触发
             BOOL awNoise = BTIsNoiseWindowClass(NSStringFromClass(artWin.class) ?: @"");
             if (!awNoise) {
-                artW = gArtworkView.bounds.size.width;
-                artH = gArtworkView.bounds.size.height;
+                // 用视觉尺寸（兼容 transform 缩放放大），而非只看 bounds
+                BTVisualSizeInWindow(gArtworkView, artWin, &artW, &artH);
                 CGFloat screenW = artWin.bounds.size.width > 0 ? artWin.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
                 CGFloat screenH = artWin.bounds.size.height > 0 ? artWin.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
                 CGFloat ratio = artW / MAX(artH, 1.0);
@@ -2269,7 +2389,13 @@ static void BTShrinkTick(CADisplayLink *link) {
                            !BTViewHasNoiseAncestor(gArtworkView)) {
                     shapeOK = YES;
                 }
-                if (shapeOK && BTArtworkLooksBig(artW, artH, screenW, screenH)) bigArt = YES;
+                // 放大判定（满足其一）：
+                //  ① 绝对大：达到大封面几何阈值（w≥150 且 ≥0.45 屏宽等）；
+                //  ② 相对基准放大：卡片内紧凑封面被放大到 ≥2 倍且至少 120pt（动画中途即可跟手触发）。
+                BOOL absBig = BTArtworkLooksBig(artW, artH, screenW, screenH);
+                BOOL relBig = (gArtworkBaseW > 0.0 &&
+                               artW >= gArtworkBaseW * 2.0 && artW >= 120.0 && artH >= 100.0);
+                if (shapeOK && (absBig || relBig)) bigArt = YES;
             }
         }
         if (bigArt) gArtworkBig = YES;
@@ -2290,8 +2416,10 @@ static void BTShrinkTick(CADisplayLink *link) {
             if (now - gShrinkLastTickLog > 1.0) {
                 gShrinkLastTickLog = now;
                 writeLog([NSString stringWithFormat:
-                    @"[SHRINK] BIG-ARTWORK cls=%@ %.0fx%.0f targetAxis=%.1f axis=%.1f minAxis=%.0f",
-                    gArtworkClass ?: @"?", artW, artH, targetAxis, gShrinkAxis, gShrinkHeight]);
+                    @"[SHRINK] BIG-ARTWORK cls=%@ %.0fx%.0f base=%.0fx%.0f card=%@ targetAxis=%.1f axis=%.1f minAxis=%.0f",
+                    gArtworkClass ?: @"?", artW, artH, gArtworkBaseW, gArtworkBaseH,
+                    NSStringFromClass(gMusicCardView.class) ?: @"-",
+                    targetAxis, gShrinkAxis, gShrinkHeight]);
             }
         } else if (hasCard) {
             gShrinkLastFound = now;
@@ -2351,7 +2479,10 @@ static void BTShrinkTick(CADisplayLink *link) {
         BTShrinkStopLink();
         gShrinkCardView = nil;
         gArtworkView = nil;
+        gMusicCardView = nil;
         gArtworkBig = NO;
+        gArtworkBaseW = 0.0;
+        gArtworkBaseH = 0.0;
         gShrinkAxis = gBTBaseAxis;
         gShrinkTargetAxis = gBTBaseAxis;
         gShrinkLastAppliedAxis = -1.0;
@@ -2413,6 +2544,14 @@ static void BTShrinkPoll(void) {
             }
         }
 
+        // 主路径：先在“音乐卡片”内锁定封面（紧凑小封面也锁），供 tick 持续跟踪放大。
+        // 这样不依赖封面“已经变大”才被发现：紧凑态记住它的引用与基准尺寸，点放大后同一 view 变大即可识别。
+        UIView *lockArt = nil; NSString *lockClass = nil;
+        CGFloat lockW = 0, lockH = 0; UIView *lockCard = nil;
+        if (win && !artWinNoise) {
+            BTShrinkLockArtworkInCard(win, &lockArt, &lockClass, &lockW, &lockH, &lockCard);
+        }
+
         if (found && foundCard) {
             gShrinkCardView = foundCard;
             gShrinkCardWin = win;
@@ -2431,7 +2570,7 @@ static void BTShrinkPoll(void) {
             gShrinkCardWin = nil;
         }
 
-        // 封面放大态缓存 + 诊断
+        // 封面缓存 + 诊断：① 全窗口大封面兜底命中优先；② 否则用音乐卡片内锁定的封面（紧凑态也跟踪）
         if (artBig && bigArt) {
             gArtworkView = bigArt;
             gArtworkWin = bigArtWin;   // 修复：必须用封面实际所在 window，而非外层锁屏 win
@@ -2447,22 +2586,50 @@ static void BTShrinkPoll(void) {
                     gArtworkLastDump = now;
                     NSString *tree = BTDumpViewTree(bigArtWin, 500, 8000);
                     NSString *ev = [NSString stringWithFormat:
-                        @"[ARTWORK-EVENT] EXPAND cls=%@ %.0fx%.0f win=%@%@ wins=[%@] tree=%@",
+                        @"[ARTWORK-EVENT] EXPAND cls=%@ %.0fx%.0f win=%@%@ card=%@ base=%.0fx%.0f wins=[%@] tree=%@",
                         bigArtClass ?: @"?", artW, artH,
                         NSStringFromClass(bigArtWin.class),
                         bigArtWin.isKeyWindow ? @"(key)" : @"",
+                        NSStringFromClass(gMusicCardView.class) ?: @"-",
+                        gArtworkBaseW, gArtworkBaseH,
                         BTAllWindowsOverview(), tree];
                     writeLog(ev);
                     writeArtworkLog(ev);
                 }
             }
         } else {
-            // 本轮没扫到大封面：仅当缓存视图已脱离窗口树才清（动画中短暂低于阈值时保留，tick 实时复核）
-            if (gArtworkView && !gArtworkView.window) {
+            // 本轮没扫到“已变大”的封面：优先保留正在跟踪的封面引用（放大动画中/短暂隐藏也不丢）
+            BOOL keepTrack = (gArtworkView && gArtworkView.window);
+            if (!keepTrack && lockArt) {
+                // 缓存失效但音乐卡片内有封面：锁定它（紧凑态），记录基准尺寸，交给 tick 持续跟踪
+                gArtworkView = lockArt;
+                gArtworkWin = win;
+                gArtworkClass = lockClass;
+                gMusicCardView = lockCard;
+                gArtworkW = lockW; gArtworkH = lockH;
+                // 基准只接受紧凑小封面（≤100pt，真机 MRUArtworkView 约 60pt），避免把放大中途误当基准
+                if (gArtworkBaseW <= 0.0 || (lockW >= 30.0 && lockW <= 100.0)) {
+                    gArtworkBaseW = lockW; gArtworkBaseH = lockH;
+                }
+                gArtworkBig = NO;
+                BTShrinkStartAnim();
+            } else if (keepTrack) {
+                // 同一封面持续跟踪：刷新视觉尺寸；仅当回落到紧凑范围(≤100)才更新基准（自适应不同封面/机型）
+                BTVisualSizeInWindow(gArtworkView, gArtworkWin, &gArtworkW, &gArtworkH);
+                if (gArtworkW >= 30.0 && gArtworkW <= 100.0 &&
+                    gArtworkH >= 30.0 && gArtworkH <= 100.0) {
+                    gArtworkBaseW = gArtworkW;
+                    gArtworkBaseH = gArtworkH;
+                }
+            } else if (gArtworkView) {
+                // 既无有效跟踪封面、卡片内也没有：彻底清理
                 gArtworkView = nil;
                 gArtworkWin = nil;
                 gArtworkClass = nil;
+                gMusicCardView = nil;
                 gArtworkBig = NO;
+                gArtworkBaseW = 0.0;
+                gArtworkBaseH = 0.0;
             }
             if (gArtworkWasBig) {
                 gArtworkWasBig = NO;
@@ -2492,14 +2659,17 @@ static void BTShrinkPoll(void) {
             }
         }
 
-        // 封面诊断日志（每 2s 一条，无条件）：根 window + 候选 + 媒体摘要 + 大形状，漏检时可凭此一次校准
+        // 封面诊断日志（每 2s 一条，无条件）：大封面命中 + 卡片锁定封面/基准 + 候选 + 媒体摘要 + 大形状
         if (now - gArtworkLastLog > 2.0) {
             gArtworkLastLog = now;
             writeLog([NSString stringWithFormat:
-                @"[ARTWORK-SCAN] big=%d hit=%@ %.0fx%.0f hitWin=%@ rootWin=%@ | candidates=[%@] | media=[%@] | bigShapes=[%@]",
+                @"[ARTWORK-SCAN] big=%d hit=%@ %.0fx%.0f hitWin=%@ rootWin=%@ | lock=%@ %.0fx%.0f base=%.0fx%.0f card=%@ | candidates=[%@] | media=[%@] | bigShapes=[%@]",
                 artBig, bigArtClass ?: @"-", artW, artH,
                 bigArtWin ? NSStringFromClass(bigArtWin.class) : @"-",
                 win ? NSStringFromClass(win.class) : @"-",
+                lockClass ?: @"-(无卡片封面)", lockW, lockH,
+                gArtworkBaseW, gArtworkBaseH,
+                lockCard ? NSStringFromClass(lockCard.class) : @"-",
                 cands.count ? [cands componentsJoinedByString:@" | "] : @"",
                 gArtworkLastMediaSig.length ? gArtworkLastMediaSig : @"",
                 bigShapes.count ? [bigShapes componentsJoinedByString:@" | "] : @""]);
@@ -2524,10 +2694,12 @@ static void BTShrinkReset(void) {
     gShrinkCardTop = CGFLOAT_MAX;
     gArtworkView = nil;
     gArtworkWin = nil;
+    gMusicCardView = nil;
     gArtworkClass = nil;
     gArtworkBig = NO;
     gArtworkWasBig = NO;
     gArtworkW = 0; gArtworkH = 0;
+    gArtworkBaseW = 0; gArtworkBaseH = 0;
     gArtworkLastMediaSig = nil;
     gArtworkLastStructSig = nil;
     gArtworkLastSnap = 0;
