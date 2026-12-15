@@ -40,13 +40,13 @@
 			<key>label</key>
 			<string>高度 HGHT（100-500）</string>
 			<key>default</key>
-			<string>100</string>
+			<string>180</string>
 			<key>placeholder</key>
-			<string>100</string>
+			<string>180</string>
 			<key>keyboardType</key>
 			<string>numbersAndPunctuation</string>
 			<key>footerText</key>
-			<string>建议 100~300，100 为原生高度</string>
+			<string>高度轴 100=原生，默认 180 明显拉长；越大越拉长（建议 100~300，最大 500）</string>
 		</dict>
 		<dict>
 			<key>cell</key>

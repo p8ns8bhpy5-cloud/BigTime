@@ -1571,7 +1571,7 @@ static void applyStyles(void) {
     // —— 读取 BigTime 面板参数（缺省值与面板一致） ——
     // 总开关沿用 LockTime 约定的 Enable 键（prefEnabled() 与各 hook 门控都读它），默认开。
     BOOL btOn = prefEnabled();
-    CGFloat btHeight = (CGFloat)readFloat(prefs, @"BTHeight", 100.0);   // HGHT 高度轴 100~500
+    CGFloat btHeight = (CGFloat)readFloat(prefs, @"BTHeight", 180.0);   // HGHT 高度轴 100~500，默认 180 明显拉长
     CGFloat btWidth  = (CGFloat)readFloat(prefs, @"BTWidth", 100.0);    // wdth 宽度轴 60~100
     CGFloat btWeight = (CGFloat)readFloat(prefs, @"BTWeight", 400.0);   // wght 粗细轴 1~1000
     CGFloat btSize   = (CGFloat)readFloat(prefs, @"BTFontSize", 84.0);  // 字号，原生大时钟约 84
