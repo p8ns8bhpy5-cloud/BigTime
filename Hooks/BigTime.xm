@@ -1,96 +1,742 @@
 //
 //  BigTime.xm
-//  锁屏大时间拉长（仿 iOS26）
+//  锁屏自定义时间 / 日期 / 星期
+//  - hook 类 + 视图树遍历双保险隐藏系统时间、日期、星期
+//  - 三个独立标签，独立位置 / 字号 / 颜色，跟随锁屏动作显隐与刷新
+//  - 设置改动经 Darwin 通知主线程实时生效，无需 respring
 //
-//  稳定架构（与用户真机验证过的 LockTime 同一套，逐点对齐）：
-//    1) 不替换系统 _UIAnimatingLabel 的字体（数字滚动动画 label，强改字体会崩）；
-//    2) 隐藏原生大时钟容器 CSProminentTimeView + CoverSheet 窗口内的原生时间 label；
-//    3) 在共同父容器 CSProminentDisplayView 上自建全屏容器 + 单个大 UILabel，
-//       用 axs66 可变字体 HGHT/wdth/wght 轴渲染，跟随父容器继承锁屏抬起/上滑 transform；
-//    4) GCD 定时器 0.12s 主线程高频重放（对抗系统重置 frame/隐藏），分钟变化才刷新文本；
-//    5) 锁屏 appear/disappear 通知 + SBDashBoardViewController/SBFLockScreenController hook 双驱动；
-//    6) 纯 runtime（Logos internal generator），不链接 CydiaSubstrate，不依赖 MSHookMessageEx。
+//  目标环境：iOS 17.0，nathanlr（Serotonin rootless，ElleKit 注入），仅注入 SpringBoard。
 //
+//  强制使用 Logos internal generator：全部 %hook 走 method_setImplementation 纯
+//  runtime 替换，不生成 MSHookMessageEx、不链接 CydiaSubstrate.framework，保证
+//  NathanLR + ElleKit（进程内无独立 CydiaSubstrate）可直接加载。
+%config(generator=internal);
 
 #import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
 #import <CoreText/CoreText.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
+#import <dlfcn.h>
+#import <math.h>
+#import <fcntl.h>
+#import <unistd.h>
 #import <sys/file.h>
 #import <sys/stat.h>
-#import <dlfcn.h>
 #import <errno.h>
+// 不依赖 CydiaSubstrate：Makefile 设置 LOGOS_DEFAULT_GENERATOR=internal，
+// Logos 用 method_setImplementation 纯 runtime 生成 hook（自带 register_hook），
+// 不生成 MSHookMessageEx、不链接 CydiaSubstrate.framework。
+#import <objc/message.h>
+#import "clockformat.h"
+#import "lunar.h"
 
-#import "BTConfig.h"
-#import "BTFontEngine.h"
-#import "BTLog.h"
-#import "BTTimeFormat.h"
+// ===================== 常量 =====================
+static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.xiaoyu.bigtime.plist";
+static NSString *const kLogPath   = @"/var/mobile/BigTime.log";
+static NSString *const kFontsDir  = @"/var/mobile/BigTime/Fonts";
+static NSString *const kPrefsChangedNotification = @"com.xiaoyu.bigtime.prefschanged";
 
-#pragma mark - 全局状态
+// ===================== 日志 =====================
+static void writeLog(NSString *msg) {
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kLogPath];
+    if (fh) { [fh seekToEndOfFile]; [fh writeData:data]; }
+    else    { [data writeToFile:kLogPath atomically:YES]; }
+}
 
-static UIView      *gContainer = nil;
-static UILabel     *gTimeLabel = nil;
-static UIView      *gAnchorView = nil;
+// ===================== 偏好读取 =====================
+static NSDictionary *loadPrefs(void) {
+    NSDictionary *p = [NSDictionary dictionaryWithContentsOfFile:kPrefsPath];
+    return p ?: @{};
+}
+
+// 总开关：填 1 开启，0（或留空以外的非 1 值）关闭；缺省视为开启（兼容旧布尔 YES）
+static BOOL prefEnabled(void) {
+    id v = loadPrefs()[@"Enable"];
+    if (v == nil) return YES;
+    if ([v isKindOfClass:[NSNumber class]]) return [v boolValue];
+    return [v integerValue] == 1;
+}
+
+static CGFloat readFloat(NSDictionary *prefs, NSString *key, CGFloat def) {
+    id v = prefs[key];
+    if (v == nil || [v isKindOfClass:[NSNull class]]) return def;
+    return [v doubleValue];
+}
+
+static NSInteger readInt(NSDictionary *prefs, NSString *key, NSInteger def) {
+    id v = prefs[key];
+    if (v == nil || [v isKindOfClass:[NSNull class]]) return def;
+    return [v integerValue];
+}
+
+// 原生时间恢复与日期/星期布局（refreshTexts 在定义之前调用，前置声明）
+static void restoreNativeTime(void);          // 只恢复原生时间（时间1 关闭 / 总开关关闭）
+static void restoreDateWeekNative(void);       // 只恢复原生日期与星期（日期星期关闭 / 总开关关闭）
+static void layoutDateWeekViews(CGFloat containerW);
+
+// 时间1 激活判定：开关开启返回 1，否则 0（时间2 已独立成插件，主插件无互斥）
+static NSInteger resolveTimeActive(NSDictionary *prefs) {
+    return readInt(prefs, @"Time1Enabled", 1) ? 1 : 0;
+}
+
+// 解析一段 “FFFFFF,100” 颜色文本（逗号前六位十六进制，# 可省略；逗号后透明度 0-100，可省略默认 100）。
+// 兼容旧版独立 <Prefix>Alpha 键：文本内未带透明度时回退旧键，再回退 100。
+static UIColor *parseHexColor(NSString *raw, NSDictionary *prefs, NSString *prefix) {
+    if (![raw isKindOfClass:[NSString class]] || !raw.length) raw = @"FFFFFF";
+    raw = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+
+    CGFloat alphaPct = readFloat(prefs, [NSString stringWithFormat:@"%@Alpha", prefix], 100);
+    NSString *hex = raw;
+    NSRange comma = [raw rangeOfString:@","];
+    if (comma.location != NSNotFound) {
+        hex = [raw substringToIndex:comma.location];
+        NSString *alphaPart = [raw substringFromIndex:comma.location + 1];
+        alphaPart = [alphaPart stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (alphaPart.length) alphaPct = alphaPart.doubleValue;
+    }
+    hex = [[hex stringByReplacingOccurrencesOfString:@"#" withString:@""]
+           stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].uppercaseString;
+    unsigned int v = 0;
+    if (hex.length == 6 && [[NSScanner scannerWithString:hex] scanHexInt:&v]) {
+        CGFloat r = ((v >> 16) & 0xFF) / 255.0;
+        CGFloat g = ((v >> 8) & 0xFF) / 255.0;
+        CGFloat b = (v & 0xFF) / 255.0;
+        CGFloat a = MAX(0, MIN(1, alphaPct / 100.0));
+        return [UIColor colorWithRed:r green:g blue:b alpha:a];
+    }
+    return [UIColor whiteColor];
+}
+
+static UIColor *readHexColor(NSDictionary *prefs, NSString *prefix) {
+    NSString *raw = prefs[[NSString stringWithFormat:@"%@ColorHex", prefix]];
+    return parseHexColor(raw, prefs, prefix);
+}
+
+// 解析一段 “X,Y” 位置文本（逗号分隔；X 为文本水平中心点，Y 为文本顶部；逗号后部分可省略）。
+static void parseXY(NSString *raw, CGFloat defX, CGFloat defY, CGFloat *outX, CGFloat *outY) {
+    *outX = defX;
+    *outY = defY;
+    if (![raw isKindOfClass:[NSString class]] || !raw.length) return;
+    raw = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSRange comma = [raw rangeOfString:@","];
+    NSString *xPart = comma.location == NSNotFound ? raw : [raw substringToIndex:comma.location];
+    NSString *yPart = comma.location == NSNotFound ? @"" : [raw substringFromIndex:comma.location + 1];
+    xPart = [xPart stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    yPart = [yPart stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (xPart.length) *outX = xPart.doubleValue;
+    if (yPart.length) *outY = yPart.doubleValue;
+}
+
+// 合并项 <Prefix>XY：格式 “X,Y”。兼容旧版独立 <Prefix>X / <Prefix>Y 键：合并项缺失/为空时逐键回退。
+static void readXY(NSDictionary *prefs, NSString *prefix, CGFloat defX, CGFloat defY,
+                   CGFloat *outX, CGFloat *outY) {
+    NSString *raw = prefs[[NSString stringWithFormat:@"%@XY", prefix]];
+    if ([raw isKindOfClass:[NSString class]] && raw.length) {
+        parseXY(raw, defX, defY, outX, outY);
+        return;
+    }
+    *outX = readFloat(prefs, [NSString stringWithFormat:@"%@X", prefix], defX);
+    *outY = readFloat(prefs, [NSString stringWithFormat:@"%@Y", prefix], defY);
+}
+
+// 解析一段 “大小,粗细” 文本；maxWeight 为档位上限，越界回退 defWeight。
+static void parseSizeWeight(NSString *raw, CGFloat defSize, NSInteger defWeight, NSInteger maxWeight,
+                            CGFloat *outSize, NSInteger *outWeight) {
+    *outSize = defSize;
+    *outWeight = defWeight;
+    if (![raw isKindOfClass:[NSString class]] || !raw.length) return;
+    raw = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSRange comma = [raw rangeOfString:@","];
+    NSString *sPart = comma.location == NSNotFound ? raw : [raw substringToIndex:comma.location];
+    NSString *wPart = comma.location == NSNotFound ? @"" : [raw substringFromIndex:comma.location + 1];
+    sPart = [sPart stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    wPart = [wPart stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (sPart.length) *outSize = sPart.doubleValue;
+    if (wPart.length) *outWeight = wPart.integerValue;
+    if (*outWeight < 1 || *outWeight > maxWeight) *outWeight = defWeight;
+}
+
+// 合并项 <Prefix>SizeWeight：格式 “大小,粗细”（日期/星期/自定义 4 档）。
+// 兼容旧版独立 <Prefix>Size / <Prefix>Weight 键；字重越界回退默认 4。
+static void readSizeWeight(NSDictionary *prefs, NSString *prefix, CGFloat defSize, NSInteger defWeight,
+                           CGFloat *outSize, NSInteger *outWeight) {
+    NSString *raw = prefs[[NSString stringWithFormat:@"%@SizeWeight", prefix]];
+    if ([raw isKindOfClass:[NSString class]] && raw.length) {
+        parseSizeWeight(raw, defSize, defWeight, 4, outSize, outWeight);
+        return;
+    }
+    *outSize = readFloat(prefs, [NSString stringWithFormat:@"%@Size", prefix], defSize);
+    *outWeight = readInt(prefs, [NSString stringWithFormat:@"%@Weight", prefix], defWeight);
+    if (*outWeight < 1 || *outWeight > 4) *outWeight = defWeight;
+}
+
+// ===================== 时间双段（时钟 / 分钟）读取 =====================
+// 时间拆成时钟、分钟两个独立标签；面板同一键内用 “/” 分隔两段：前段时钟、后段分钟。
+// 不含 “/” 的旧单段配置两段共用同一值，保证旧配置不丢。
+static NSArray<NSString *> *splitPair(NSString *raw) {
+    if (![raw isKindOfClass:[NSString class]] || !raw.length) return @[@"", @""];
+    raw = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSRange slash = [raw rangeOfString:@"/"];
+    if (slash.location == NSNotFound) return @[raw, @""];   // 无斜杠：第二段留空（分钟段用默认值）
+    NSString *a = [[raw substringToIndex:slash.location]
+                   stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *b = [[raw substringFromIndex:slash.location + 1]
+                   stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return @[a, b];
+}
+
+// 字号粗细双段（时间 6 档）：<Prefix>SizeWeight = “时钟大小,时钟粗细/分钟大小,分钟粗细”
+static void readSizeWeightPair(NSDictionary *prefs, NSString *prefix,
+                                CGFloat defSize1, NSInteger defW1, CGFloat defSize2, NSInteger defW2,
+                                CGFloat *outSize1, NSInteger *outW1, CGFloat *outSize2, NSInteger *outW2) {
+    NSArray<NSString *> *parts = splitPair(prefs[[NSString stringWithFormat:@"%@SizeWeight", prefix]]);
+    parseSizeWeight(parts[0], defSize1, defW1, 6, outSize1, outW1);
+    parseSizeWeight(parts[1], defSize2, defW2, 6, outSize2, outW2);
+}
+
+// 颜色双段：<Prefix>ColorHex = “时钟hex,时钟alpha/分钟hex,分钟alpha”
+static void readHexColorPair(NSDictionary *prefs, NSString *prefix,
+                             UIColor **out1, UIColor **out2) {
+    NSArray<NSString *> *parts = splitPair(prefs[[NSString stringWithFormat:@"%@ColorHex", prefix]]);
+    *out1 = parseHexColor(parts[0], prefs, prefix);
+    *out2 = parseHexColor(parts[1], prefs, prefix);
+}
+
+// 字体双段：<Prefix>Font = “时钟字体文件/分钟字体文件”，留空系统字体
+static void readFontPair(NSDictionary *prefs, NSString *prefix,
+                         NSString **out1, NSString **out2) {
+    NSArray<NSString *> *parts = splitPair(prefs[[NSString stringWithFormat:@"%@Font", prefix]]);
+    *out1 = parts[0].length ? parts[0] : @"";
+    *out2 = parts[1].length ? parts[1] : @"";
+}
+
+// ===================== 自定义字体注册与解析 =====================
+// 日期 / 星期 / 自定义标签字重档位（数字输入 1-4，默认 4）：1 细体 2 常规 3 中等 4 粗体
+static CGFloat weightValue(NSInteger n) {
+    switch (n) {
+        case 1: return UIFontWeightThin;
+        case 2: return UIFontWeightRegular;
+        case 3: return UIFontWeightMedium;
+        case 4:
+        default: return UIFontWeightBold;
+    }
+}
+
+// 时间标签 6 档字重（1 细体 2 常规 3 中等 4 半粗 5 粗体[默认] 6 特粗），越界回退 5
+static CGFloat weightValueTime6(NSInteger n) {
+    switch (n) {
+        case 1: return UIFontWeightThin;
+        case 2: return UIFontWeightRegular;
+        case 3: return UIFontWeightMedium;
+        case 4: return UIFontWeightSemibold;
+        case 6: return UIFontWeightHeavy;
+        case 5:
+        default: return UIFontWeightBold;
+    }
+}
+
+// 文件名（含扩展名）→ PostScript 名，供 UIFont fontWithName: 查找
+static NSDictionary<NSString *, NSString *> *gFontMap = nil;
+// 本进程已成功注册过的字体文件绝对路径：Darwin 通知会多次触发 registerCustomFonts，
+// CTFontManager 对同一 URL 重复注册会返回 false 并刷“注册失败”日志，故去重。
+static NSMutableSet<NSString *> *gRegisteredFontPaths = nil;
+
+static void registerCustomFonts(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:kFontsDir withIntermediateDirectories:YES attributes:nil error:nil];
+    if (!gRegisteredFontPaths) gRegisteredFontPaths = [NSMutableSet set];
+
+    NSMutableDictionary<NSString *, NSString *> *map = [NSMutableDictionary dictionary];
+    NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:kFontsDir error:nil] ?: @[];
+    for (NSString *name in files) {
+        NSString *lower = name.lowercaseString;
+        // 支持 ttf / otf / ttc（ttc 为字体集合，CTFontManager 可直接注册，取首个字体的 PostScript 名）
+        if (![lower hasSuffix:@".ttf"] && ![lower hasSuffix:@".otf"] && ![lower hasSuffix:@".ttc"]) continue;
+        NSString *path = [kFontsDir stringByAppendingPathComponent:name];
+        NSURL *url = [NSURL fileURLWithPath:path];
+        if (![gRegisteredFontPaths containsObject:path]) {
+            CFErrorRef err = NULL;
+            Boolean ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &err);
+            if (!ok) {
+                // 重复注册（进程内已注册）在部分系统版本也会返回 false，仅在确有 error 时记录
+                if (err) {
+                    writeLog([NSString stringWithFormat:@"[FONT] 注册失败 %@: %@", name, err]);
+                    CFRelease(err);
+                }
+            } else {
+                [gRegisteredFontPaths addObject:path];
+            }
+        }
+        // 用公开 URL 属性构造字体描述符，读取 PostScript 名供 UIFont fontWithName: 查找
+        NSDictionary<NSString *, NSURL *> *attrs = @{ (__bridge NSString *)kCTFontURLAttribute: url };
+        CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)attrs);
+        if (desc) {
+            CTFontRef ct = CTFontCreateWithFontDescriptor(desc, 12.0, NULL);
+            if (ct) {
+                CFStringRef psRef = CTFontCopyPostScriptName(ct);
+                if (psRef) {
+                    NSString *ps = (__bridge_transfer NSString *)psRef;
+                    if (ps.length) map[name] = ps;
+                }
+                CFRelease(ct);
+            }
+            CFRelease(desc);
+        }
+    }
+    gFontMap = [map copy];
+    if (gFontMap.count)
+        writeLog([NSString stringWithFormat:@"[FONT] 已注册 %lu 个自定义字体", (unsigned long)gFontMap.count]);
+}
+
+// 底层：指定字体文件名 + 系统字重；自定义字体加载成功则忽略字重档位，失败回退系统字重字体
+static UIFont *fontForFileWeight(NSString *fontFile, CGFloat size, CGFloat weight) {
+    if ([fontFile isKindOfClass:[NSString class]] && fontFile.length && gFontMap[fontFile]) {
+        UIFont *custom = [UIFont fontWithName:gFontMap[fontFile] size:size];
+        if (custom) return custom;
+        writeLog([NSString stringWithFormat:@"[FONT] %@ 加载失败，回退系统字体", fontFile]);
+    }
+    return [UIFont systemFontOfSize:size weight:weight];
+}
+
+// 解析标签字体（日期 / 星期 / 自定义，4 档字重）：选了自定义字体则字体优先（忽略字重档位）；未选回退系统字重字体
+static UIFont *resolveLabelFont(NSDictionary *prefs, NSString *prefix, CGFloat size, NSInteger weightIdx) {
+    NSString *fontFile = prefs[[NSString stringWithFormat:@"%@Font", prefix]];
+    if (weightIdx < 1 || weightIdx > 4) weightIdx = 4;
+    return fontForFileWeight(fontFile, size, weightValue(weightIdx));
+}
+
+// 时间双段字体：分别传入时钟 / 分钟字体文件名，6 档字重
+static UIFont *resolveTimeLabelFontFile(NSString *fontFile, CGFloat size, NSInteger weightIdx) {
+    if (weightIdx < 1 || weightIdx > 6) weightIdx = 5;
+    return fontForFileWeight(fontFile, size, weightValueTime6(weightIdx));
+}
+
+// ===================== BigTime 可变字体拉长引擎（axs66.otf HGHT/wdth/wght） =====================
+// 设计原则（真机验证过的坑）：
+//  1) 不硬编码轴 ID，运行时用 axis tag（HGHT/wdth/wght）在 CTFontCopyVariationAxes 里匹配；
+//  2) 每个轴的用户值先按该轴 min/default/max 夹紧，避免越界导致字体回退；
+//  3) 用 CTFontDescriptorCreateCopyWithVariation 生成变体描述符，再 UIFont fontWithDescriptor:size:；
+//  4) 任何一步失败都回退到系统字体，绝不让 hook 崩溃；
+//  5) 内置 axs66.otf 由 postinst 从 DynamicLibraries 复制到 /var/mobile/BigTime/Fonts，
+//     这里同时兼容直接从 dylib 同目录 / 资源目录加载，避免复制时序问题。
+
+static NSString *const kBTBuiltinFontName = @"axs66.otf";
+static NSString *const kBTFontPostScriptName = @"SFAdaptiveSoftNumeric-hg100wd";
+
+// 缓存：已注册的内置字体 URL / 轴信息
+static NSURL *gBTFontURL = nil;
+static NSMutableDictionary<NSNumber *, NSDictionary *> *gBTAxes = nil; // axisIdentifier -> axis dict
+static BOOL gBTFontRegistered = NO;
+
+static NSString *BTTagToString(uint32_t tag) {
+    char s[5] = {0};
+    s[0] = (tag >> 24) & 0xFF; s[1] = (tag >> 16) & 0xFF;
+    s[2] = (tag >> 8) & 0xFF;  s[3] = tag & 0xFF;
+    return [NSString stringWithUTF8String:s];
+}
+
+// 在多个候选位置寻找 axs66.otf（字体库目录、dylib 同目录、bundle 资源）
+static NSURL *BTFindBuiltinFont(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    [candidates addObject:[kFontsDir stringByAppendingPathComponent:kBTBuiltinFontName]];
+    // dylib 自身所在目录（DynamicLibraries / TweakInject）
+    Dl_info info;
+    if (dladdr((void *)&BTFindBuiltinFont, &info) && info.dli_fname) {
+        NSString *dylibPath = [NSString stringWithUTF8String:info.dli_fname];
+        NSString *dir = [dylibPath stringByDeletingLastPathComponent];
+        [candidates addObject:[dir stringByAppendingPathComponent:kBTBuiltinFontName]];
+        [candidates addObject:[dir stringByAppendingPathComponent:@"BigTime.bundle/axs66.otf"]];
+    }
+    // 主 bundle / 插件 bundle 资源
+    NSString *res = [[NSBundle mainBundle] pathForResource:@"axs66" ofType:@"otf"];
+    if (res) [candidates addObject:res];
+    for (NSString *p in candidates) {
+        if ([fm fileExistsAtPath:p]) return [NSURL fileURLWithPath:p];
+    }
+    return nil;
+}
+
+// 注册内置字体并读取 fvar 轴；返回 YES 表示可用
+static BOOL BTRegisterBuiltinFont(void) {
+    if (gBTFontRegistered) return gBTFontURL != nil;
+    gBTFontRegistered = YES;
+    NSURL *url = BTFindBuiltinFont();
+    if (!url) { writeLog(@"[BT-FONT] 未找到内置 axs66.otf"); return NO; }
+    gBTFontURL = url;
+
+    CFErrorRef err = NULL;
+    Boolean ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &err);
+    if (!ok && err) {
+        // 重复注册返回 false 且无 error 属正常；有 error 才记录
+        writeLog([NSString stringWithFormat:@"[BT-FONT] 注册返回 false: %@", err]);
+        CFRelease(err);
+    }
+
+    // 用默认实例读取轴信息
+    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes(
+        (__bridge CFDictionaryRef)@{ (__bridge NSString *)kCTFontURLAttribute: url });
+    if (!desc) return NO;
+    CTFontRef ct = CTFontCreateWithFontDescriptor(desc, 12.0, NULL);
+    if (ct) {
+        CFArrayRef axes = CTFontCopyVariationAxes(ct);
+        if (axes) {
+            gBTAxes = [NSMutableDictionary dictionary];
+            CFIndex n = CFArrayGetCount(axes);
+            for (CFIndex i = 0; i < n; i++) {
+                CFDictionaryRef ax = (CFDictionaryRef)CFArrayGetValueAtIndex(axes, i);
+                NSNumber *ident = (__bridge NSNumber *)CFDictionaryGetValue(ax, kCTFontVariationAxisIdentifierKey);
+                // CoreText 轴 identifier 的低 32 位即 FourCC tag（HGHT/wdth/wght）。
+                // 兼容个别实现把 tag 放在高 32 位的情况，两个位置都尝试转成字符串匹配。
+                uint64_t raw = ident.unsignedLongLongValue;
+                uint32_t lo = (uint32_t)(raw & 0xFFFFFFFFULL);
+                uint32_t hi = (uint32_t)((raw >> 32) & 0xFFFFFFFFULL);
+                NSString *tagStr = BTTagToString(lo);
+                if (![tagStr length] || [tagStr isEqualToString:@"\0\0\0\0"]) tagStr = BTTagToString(hi);
+                NSMutableDictionary *rec = [NSMutableDictionary dictionaryWithDictionary:(__bridge NSDictionary *)ax];
+                rec[@"__tag"] = tagStr;
+                if (ident) gBTAxes[ident] = rec;
+                writeLog([NSString stringWithFormat:@"[BT-FONT] 轴 tag=%@ id=%@ min=%@ def=%@ max=%@",
+                          tagStr, ident,
+                          CFDictionaryGetValue(ax, kCTFontVariationAxisMinimumValueKey),
+                          CFDictionaryGetValue(ax, kCTFontVariationAxisDefaultValueKey),
+                          CFDictionaryGetValue(ax, kCTFontVariationAxisMaximumValueKey)]);
+            }
+            CFRelease(axes);
+        }
+        CFRelease(ct);
+    }
+    CFRelease(desc);
+    writeLog([NSString stringWithFormat:@"[BT-FONT] 内置字体就绪 url=%@ axes=%lu", url.path, (unsigned long)gBTAxes.count]);
+    return gBTFontURL != nil;
+}
+
+// 按 tag（HGHT/wdth/wght）找轴的 identifier
+static NSNumber *BTFindAxisId(NSString *tag) {
+    for (NSNumber *ident in gBTAxes) {
+        NSDictionary *rec = gBTAxes[ident];
+        if ([rec[@"__tag"] isEqualToString:tag]) return ident;
+    }
+    return nil;
+}
+
+// 夹紧到轴范围；轴缺失时用传入的 fallback 范围
+static CGFloat BTClampAxis(NSString *tag, CGFloat value, CGFloat fallbackMin, CGFloat fallbackDef, CGFloat fallbackMax) {
+    NSNumber *ident = BTFindAxisId(tag);
+    NSDictionary *rec = ident ? gBTAxes[ident] : nil;
+    CGFloat mn = fallbackMin, df = fallbackDef, mx = fallbackMax;
+    if (rec) {
+        NSNumber *a = rec[(__bridge NSString *)kCTFontVariationAxisMinimumValueKey];
+        NSNumber *b = rec[(__bridge NSString *)kCTFontVariationAxisDefaultValueKey];
+        NSNumber *c = rec[(__bridge NSString *)kCTFontVariationAxisMaximumValueKey];
+        if (a) mn = a.doubleValue;
+        if (b) df = b.doubleValue;
+        if (c) mx = c.doubleValue;
+    }
+    if (value < mn) value = mn;
+    if (value > mx) value = mx;
+    return value;
+}
+
+// 构造 axs66 可变字体：height=HGHT 高度轴(100~500)，width=wdth(60~100)，weight=wght(1~1000)
+// size 为字号；返回 nil 表示不可用（调用方回退）。
+static UIFont *BTMakeVariableFont(CGFloat size, CGFloat height, CGFloat width, CGFloat weight) {
+    if (!BTRegisterBuiltinFont()) return nil;
+    if (size <= 0) size = 84;
+
+    // 先取默认描述符（URL 方式），再逐轴叠加 variation。
+    // 注意：iPhoneOS16.5 SDK 的 CTFontDescriptorCreateCopyWithVariation 是“逐轴”签名
+    //   (original, CFNumberRef axisIdentifier, CGFloat value)，一次设一个轴，需链式调用。
+    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes(
+        (__bridge CFDictionaryRef)@{ (__bridge NSString *)kCTFontURLAttribute: gBTFontURL });
+    if (!desc) return nil;
+
+    // 依次对 HGHT / wdth / wght 三个轴做 copy-with-variation；任一轴缺失则跳过该轴。
+    struct BTAxisReq { NSString *tag; CGFloat value; CGFloat mn, def, mx; };
+    struct BTAxisReq reqs[3] = {
+        { @"HGHT", height, 100, 100, 500 },   // 高度轴（拉长核心）
+        { @"wdth", width,  60,  100, 100 },   // 宽度轴（物理只能收窄 60~100）
+        { @"wght", weight, 1,   400, 1000 },  // 粗细轴
+    };
+    for (int i = 0; i < 3; i++) {
+        NSNumber *axisId = BTFindAxisId(reqs[i].tag);
+        if (!axisId) continue;
+        CGFloat v = BTClampAxis(reqs[i].tag, reqs[i].value, reqs[i].mn, reqs[i].def, reqs[i].mx);
+        CTFontDescriptorRef next = CTFontDescriptorCreateCopyWithVariation(
+            desc, (__bridge CFNumberRef)axisId, v);
+        CFRelease(desc);
+        if (!next) { desc = NULL; break; }
+        desc = next;
+    }
+    if (!desc) return nil;
+
+    UIFont *font = [UIFont fontWithDescriptor:(__bridge UIFontDescriptor *)desc size:size];
+    CFRelease(desc);
+    if (!font) {
+        // 描述符变体失败，回退 PostScript 名默认实例
+        font = [UIFont fontWithName:kBTFontPostScriptName size:size];
+    }
+    return font;
+}
+
+// ===================== 全局视图状态 =====================
+static UIView   *gContainer   = nil;
+static UILabel  *gHourLabel   = nil;   // 时钟（时间拆分前段）
+static UILabel  *gMinuteLabel = nil;   // 分钟（时间拆分后段）
+static UILabel  *gDateLabel   = nil;
+static UILabel  *gWeekLabel   = nil;
+// 日期 / 星期布局参数缓存（applyStyles 设置，refreshTexts 文字更新后按右缘重算，修复切换语言错位）
+static CGFloat   gDateX = 375, gDateY = 168, gDateS = 24;
+static NSInteger gDateW = 4;
+static CGFloat   gWeekX = 300, gWeekY = 168, gWeekS = 24;
+static NSInteger gWeekW = 4;
+static UIFont   *gDateFont = nil;
+static UIColor  *gDateColor = nil;
+static UIFont   *gWeekFont = nil;
+static UIColor  *gWeekColor = nil;
+static UILabel  *gCustomLabel = nil;
+static UIView   *gAnchorView   = nil;
+static BOOL      gLockVisible = NO;
 static dispatch_source_t gTimer = nil;
-static BOOL gLockVisible = NO;
-static NSInteger gLastMinute = -1;
-static NSInteger gTick = 0;
-static CGFloat gCachedNativeTopY = -1;
-static CGFloat gCachedNativeSize = 84;
-static BOOL gTimeRestoring = NO;
+static NSInteger gLastMinute  = -1;
+static NSInteger gDiagRound    = 0;
+static NSInteger gAnchorTick   = 0;
+static NSString *gWeekPrefix  = @"周";
+static NSString *gCustomText  = @"";
+// 日期 / 星期共用：总开关（关闭恢复原生日期和星期）+ 共用英文开关 + 去月日开关
+static BOOL      gDateWeekEnabled = YES;
+static BOOL      gDateWeekEnglish = NO;
+static BOOL      gDateCompact = NO;   // 中文去月日（11/1）；英文开关开启时自动失效（互斥）
+// 时间拆分开关（打开=时钟/分钟双标签，关闭=合并完整时间；仅时间1）
+static BOOL      gTimeSplit = NO;
+// 时间1 激活状态：1=显示自定义时间，0=不显示（时间2 已独立成插件）
+static NSInteger gTimeActive = 1;
+// 农历（并入日期日历组，独立标签 gLunarLabel，与日期/星期同样可设位置/字号/粗细/颜色/字体）
+static BOOL      gLunarEnabled = NO;
+static CGFloat   gLunarX = 220, gLunarY = 90, gLunarS = 18;
+static NSInteger gLunarW = 4;
+static UIFont   *gLunarFont = nil;
+static UIColor  *gLunarColor = nil;
+static UILabel  *gLunarLabel = nil;
+// 农历文本缓存（每分钟刷新，避免重复换算）
+static NSString *gCachedLunarText = @"";
+static NSInteger gCachedLunarDay = -1;
 
-static const void *kBTTimeHiddenKey = &kBTTimeHiddenKey;
+// ===================== 系统锁屏小组件（widget）移动状态 =====================
+// 只移动系统原生锁屏小组件/封面卡片；本插件自定义的时间/日期/星期/文本标签始终不受影响。
+// 小组件垂直偏移（数值模式）：正下移 / 负上移 / 0 原位
+static CGFloat gWidgetOffset = 0;
+static NSInteger gWidgetDiagCount = 0;
+// 防闪回：CSProminentEmptyElementView setFrame: 拦截改写中的重入标志（见 hook 区）
+static BOOL ltApplyingWidgetFrame = NO;
+// 缓存每个被移动视图的系统原始 frame（associatedObject），始终基于原始 frame 叠加，避免反复累加漂移
+static void *kWidgetOriginalFrameKey = &kWidgetOriginalFrameKey;
+// 首次命中后缓存的已跟踪视图指针：布局/解锁动画期间先对缓存指针重放，不依赖每次重新按类名发现，
+// 防止系统切换层级后类名匹配失败导致一帧空隙闪回原生位置。
+static NSHashTable<UIView *> *gTrackedWidgets = nil;
 
-#pragma mark - 文本/窗口/父链工具（对齐 LockTime）
+// ===================== 原生锁头图标（LOCKGlyph）位置 / 缩放状态 =====================
+// 只保留系统原样 + 位置(X,Y) + 缩放：面板合并项 LockXY = “X,Y”，0,0 表示沿用系统原位，填非 0 才移动；
+// LockScale=1 不缩放（<1 缩小，>1 放大）。位移经 transform 平移实现，不主动改写 center。
+static CGFloat gLockX = 0;
+static CGFloat gLockY = 0;
+static CGFloat gLockScale = 1.0;
+// 解锁动画锁定期：setLocked:NO 瞬间把锁头还原到系统原位，让系统飞散动画从原位开始，
+// 避免大 X/Y 偏移把动画起点带到屏幕边缘导致锁头飞出屏幕消失；期间暂停套用位置。
+static BOOL gLockUnlockAnimLockout = NO;
+static NSInteger gLockDiagCount = 0;
+static NSHashTable<UIView *> *gTrackedLocks = nil;
 
-static NSString *BTLabelText(UILabel *lab) {
+// ===================== 文本特征识别 =====================
+static BOOL matchesTimeText(NSString *s) {
+    if (!s.length) return NO;
+    NSPredicate *p = [NSPredicate predicateWithFormat:@"SELF MATCHES %@", @"^\\d{1,2}:\\d{2}$"];
+    return [p evaluateWithObject:s];
+}
+
+static BOOL matchesDateText(NSString *s) {
+    if (!s.length) return NO;
+    NSPredicate *p = [NSPredicate predicateWithFormat:@"SELF MATCHES %@", @"^\\d{1,2}月\\d{1,2}日.*"];
+    return [p evaluateWithObject:s];
+}
+
+static BOOL matchesWeekText(NSString *s) {
+    if (!s.length) return NO;
+    static NSSet *weeks = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        weeks = [NSSet setWithArray:@[@"周日", @"周一", @"周二", @"周三", @"周四", @"周五", @"周六"]];
+    });
+    return [weeks containsObject:s];
+}
+
+// 原生解锁提示文字特征（中文 / 英文 Face ID、Touch ID、密码键盘、widget 编辑模式各状态文案）。
+// 本轮放弃自定义解锁文字：命中即隐藏系统原生提示；短词（“编辑”）由调用处再用底部区域位置二次限定，避免误伤通知列表。
+static BOOL matchesUnlockHintText(NSString *s) {
+    if (!s.length) return NO;
+    NSArray *keywords = @[@"轻扫以解锁", @"向上轻扫", @"向下看", @"轻扫", @"上滑", @"看一眼",
+                          @"Face ID", @"FaceID", @"Touch ID", @"密码", @"解锁", @"打开",
+                          @"输入密码", @"轻点", @"编辑",
+                          @"swipe up", @"Swipe up", @"swipe", @"Swipe", @"Unlock", @"unlock",
+                          @"to open", @"to unlock", @"Authenticate", @"authenticate", @"Unlock with"];
+    for (NSString *k in keywords) if ([s containsString:k]) return YES;
+    return NO;
+}
+
+// 仅短词“编辑”单独出现时，需要额外位置判定，避免把通知/桌面里的同名按钮一并隐藏。
+static BOOL isShortUnlockKeyword(NSString *s) {
+    return [s isEqualToString:@"编辑"];
+}
+
+// 锁屏电量 / 充电文字特征：覆盖纯百分比（82%）、“目前电量 68%”整句、“充电中/已充满”及英文文案；
+// 状态栏电量由调用处 inStatusBar 排除。
+static BOOL matchesBatteryPercentText(NSString *s) {
+    if (!s.length) return NO;
+    NSString *trimmed = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    // 纯百分比数字
+    NSPredicate *p = [NSPredicate predicateWithFormat:@"SELF MATCHES %@",
+                      @"^\\s*(电量\\s*)?\\d{1,3}\\s*%\\s*$"];
+    if ([p evaluateWithObject:trimmed]) return YES;
+    // 整句含数字与 %（如“目前电量 68%”“电量剩余 82%”）
+    if ([trimmed containsString:@"%"] && [trimmed rangeOfCharacterFromSet:[NSCharacterSet decimalDigitCharacterSet]].location != NSNotFound) return YES;
+    // 充电 / 电量 / 剩余关键词（不含“电池”：系统低电量弹窗“电池电量低”会命中，v72 实测误隐藏弹窗文字）
+    NSArray *kw = @[@"电量", @"充电", @"剩余", @"battery", @"Battery", @"charging", @"Charging", @"percent", @"Percent"];
+    for (NSString *k in kw) if ([trimmed containsString:k]) return YES;
+    static NSSet *chargeWords = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        chargeWords = [NSSet setWithArray:@[@"已充满", @"已充满电", @"充电中", @"Charging", @"Charged", @"Fully charged"]];
+    });
+    return [chargeWords containsObject:trimmed];
+}
+
+// 真机日志（BigTime(9).log，v1.0.0-28 段）实证的两个原生提示词容器：
+//  - CSProminentTextElementView > _UIAnimatingLabel（顶部主提示，旧父链，已能藏）
+//  - CSTeachableMomentsContainerView > UIView > SBUILegibilityLabel > UILabel（教学提示，
+//    frame 0,0 被状态栏坐标判定误排除，是“一闪而过没藏住”的主体）
+static BOOL isHintContainerClass(NSString *cls) {
+    return [cls isEqualToString:@"CSTeachableMomentsContainerView"] ||
+           [cls isEqualToString:@"CSProminentTextElementView"];
+}
+
+// 沿父链判断视图是否位于某个原生提示词容器内（绕过局部 frame 0,0 / 状态栏坐标误判）
+static BOOL insideHintContainer(UIView *v) {
+    UIView *node = v;
+    while (node) {
+        if (isHintContainerClass(NSStringFromClass([node class]))) return YES;
+        node = node.superview;
+    }
+    return NO;
+}
+
+// 前向声明：沿父链判断视图是否位于系统原生锁屏小组件卡片内部（定义见 widget 模块，用于
+// 充电大图标隐藏时排除 widget 内部图片，避免误隐藏小组件预览内容）。
+static BOOL insideWidgetContainer(UIView *v);
+
+// 真机日志实证：锁屏底部状态条 CSFixedFooterView > CSStatusTextView 承载电量文字与电池图标
+// （其内 SBUILegibilityShadowView > UIImageView 27×36 即电池图标）。只识别这条底部状态链，
+// 不沿链回溯隐藏上层大容器，避免连带整棵子树。
+static BOOL insideBatteryStatusChain(UIView *v) {
+    UIView *node = v;
+    while (node) {
+        NSString *cls = NSStringFromClass([node class]);
+        if ([cls isEqualToString:@"CSStatusTextView"] ||
+            [cls isEqualToString:@"CSFixedFooterView"]) return YES;
+        node = node.superview;
+    }
+    return NO;
+}
+
+// 通知列表 / 通知卡片祖先判定：提示词与电量文字规则都不得命中通知内短信 / 卡片文本（口径：不碰通知列表）
+static BOOL insideNotificationChain(UIView *v) {
+    UIView *node = v;
+    while (node) {
+        NSString *cls = NSStringFromClass([node class]);
+        if ([cls hasPrefix:@"NCNotification"] || [cls hasPrefix:@"CSCombinedList"]) return YES;
+        node = node.superview;
+    }
+    return NO;
+}
+
+// 锁屏底部快捷操作区（手电筒 / 相机）祖先判定：真机日志实证该区按钮内 UIImageView(30×30) 位于
+// CSQuickActionsView > CSQuickActionsButton，不得被充电大图标规则误隐藏。
+static BOOL insideQuickActions(UIView *v) {
+    UIView *node = v;
+    while (node) {
+        NSString *cls = NSStringFromClass([node class]);
+        if ([cls hasPrefix:@"CSQuickActions"]) return YES;
+        node = node.superview;
+    }
+    return NO;
+}
+
+static NSString *viewPath(UIView *v) {
+    NSMutableArray *parts = [NSMutableArray array];
+    UIView *cur = v;
+    while (cur) {
+        [parts insertObject:NSStringFromClass([cur class]) atIndex:0];
+        cur = cur.superview;
+    }
+    return [parts componentsJoinedByString:@" > "];
+}
+
+// 诊断：逐层输出类名 / frame / transform 平移与缩放 / alpha / hidden，定位真正参与锁屏位移动画的容器
+static NSString *describeViewChain(UIView *v) {
+    NSMutableArray *parts = [NSMutableArray array];
+    UIView *cur = v;
+    NSInteger depth = 0;
+    while (cur && depth < 12) {
+        CGAffineTransform t = cur.transform;
+        [parts addObject:[NSString stringWithFormat:
+            @"%@{frame=%@,tx=%.1f,ty=%.1f,sx=%.2f,sy=%.2f,alpha=%.2f,hidden=%d}",
+            NSStringFromClass([cur class]),
+            NSStringFromCGRect(cur.frame),
+            t.tx, t.ty, t.a, t.d, cur.alpha, cur.isHidden]];
+        cur = cur.superview;
+        depth++;
+    }
+    return [parts componentsJoinedByString:@"  >>  "];
+}
+
+// 统一取标签文本：普通 text 优先，缺失时回退富文本 string（iOS17 锁屏可能用 attributedText）
+static NSString *labelText(UILabel *lab) {
     if (lab.text.length) return lab.text;
     return lab.attributedText.string;
 }
 
-// 匹配锁屏大时间：HH:mm / h:mm，冒号前 1-2 位数字
-static BOOL BTMatchesTimeText(NSString *s) {
-    if (s.length < 3 || s.length > 6) return NO;
-    NSRange r = [s rangeOfString:@":"];
-    if (r.location == NSNotFound || r.location < 1 || r.location > 2) return NO;
-    NSString *head = [s substringToIndex:r.location];
-    NSString *tail = [s substringFromIndex:r.location + 1];
-    NSCharacterSet *digits = [NSCharacterSet decimalDigitCharacterSet];
-    if (head.length < 1 || head.length > 2) return NO;
-    if ([[head stringByTrimmingCharactersInSet:digits] length] != 0) return NO;
-    if (tail.length < 2) return NO;
-    if ([[tail substringToIndex:2] rangeOfCharacterFromSet:digits].location == NSNotFound) return NO;
-    return YES;
-}
-
-static NSMutableSet *BTCollectWindows(void) {
-    NSMutableSet *windows = [NSMutableSet set];
-    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
-        if ([sc respondsToSelector:@selector(windows)]) {
-            for (UIWindow *w in [(id)sc windows]) [windows addObject:w];
-        }
+// 通用取视图文本：兼容非 UILabel 容器/按钮上的 text / attributedText（原生解锁提示可能挂在按钮或私有控件内）
+static NSString *viewText(id v) {
+    if ([v respondsToSelector:@selector(text)]) {
+        NSString *t = [v performSelector:@selector(text)];
+        if (t.length) return t;
     }
-    return windows;
-}
-
-static UIWindow *BTBestDisplayWindow(void) {
-    UIWindow *best = nil;
-    for (UIWindow *w in BTCollectWindows()) {
-        if (w.isHidden) continue;
-        if (!best || w.bounds.size.height > best.bounds.size.height) best = w;
+    if ([v respondsToSelector:@selector(attributedText)]) {
+        NSAttributedString *at = [v performSelector:@selector(attributedText)];
+        if (at.length) return at.string;
     }
-    return best;
+    return nil;
 }
 
-static BOOL BTIsStatusBarOrSwitcher(UIView *v) {
+static BOOL isStatusBarOrSwitcher(UIView *v) {
     NSString *cls = NSStringFromClass([v class]);
     if ([cls containsString:@"StatusBar"]) return YES;
+    if ([viewPath(v) containsString:@"StatusBar"]) return YES;
     UIWindow *win = v.window;
     if (win && [NSStringFromClass([win class]) containsString:@"Switcher"]) return YES;
     return NO;
 }
 
-static UIView *BTFullscreenAncestor(UIView *label) {
+// ===================== 农历（并入日期日历组） =====================
+// 农历字符串由 Sources/lunar.m 的 ltLunarCarrierDateString() 提供（公历→农历月日，不含生肖年）。
+// 这里只保留“取当天农历文本”的轻量缓存，供日期组的独立农历标签使用；不再替换状态栏运营商。
+
+// ===================== 全屏容器/锚点辅助 =====================
+// 沿标签父链选择全屏容器作为兜底：从标签往上，第一个高度 ≥75% 屏高的节点即停（低层优先），
+// 避免一路爬到静态 window 而脱离锁屏动画层级。
+static UIView *fullscreenAncestor(UIView *label) {
     CGFloat screenH = [UIScreen mainScreen].bounds.size.height;
     UIView *node = label;
     while (node.superview) {
@@ -100,7 +746,9 @@ static UIView *BTFullscreenAncestor(UIView *label) {
     return label.superview;
 }
 
-static UIView *BTVisibleAnchor(UIView *anchor) {
+// 校正锚点：若所选视图（或其某层祖先）被隐藏，向上移动到第一个自身可见的全屏层，
+// 避免容器挂进 hidden=YES 的子树导致整组标签不渲染。
+static UIView *visibleAnchor(UIView *anchor) {
     CGFloat screenH = [UIScreen mainScreen].bounds.size.height;
     UIView *node = anchor;
     while (node) {
@@ -110,14 +758,16 @@ static UIView *BTVisibleAnchor(UIView *anchor) {
     return anchor;
 }
 
-static NSArray<UIView *> *BTSuperviewChain(UIView *label) {
-    NSMutableArray *chain = [NSMutableArray array];
+// 返回标签父链：索引 0 = 直接 superview，末尾 = window
+static NSArray<UIView *> *superviewChain(UIView *label) {
+    NSMutableArray<UIView *> *chain = [NSMutableArray array];
     UIView *node = label.superview;
     while (node) { [chain addObject:node]; node = node.superview; }
     return chain;
 }
 
-static UIView *BTCommonAncestorOfChains(NSArray<NSArray<UIView *> *> *chains) {
+// 多条父链的最近共同祖先（共同父容器，与原生标签同层级，随该容器一起上滑/视差动画）
+static UIView *commonAncestorOfChains(NSArray<NSArray<UIView *> *> *chains) {
     if (chains.count == 0) return nil;
     if (chains.count == 1) return chains[0].firstObject;
     NSUInteger minLen = NSNotFound;
@@ -133,207 +783,100 @@ static UIView *BTCommonAncestorOfChains(NSArray<NSArray<UIView *> *> *chains) {
     return common;
 }
 
-// 找原生大时钟 label（字号 >=50，排除状态栏 17pt），并缓存其在锚点坐标系的位置/字号
-static UILabel *BTFindNativeTimeLabel(UIView *root) {
-    if (!root) return nil;
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
-    while (stack.count) {
-        UIView *v = stack.lastObject;
-        [stack removeLastObject];
-        if ([v isKindOfClass:[UILabel class]]) {
-            UILabel *lab = (UILabel *)v;
-            NSString *t = BTLabelText(lab);
-            if (BTMatchesTimeText(t) && lab.font.pointSize >= 50) return lab;
-        }
-        for (UIView *sub in v.subviews) [stack addObject:sub];
-    }
-    return nil;
+// ===================== 窗口收集 =====================
+static NSMutableSet *collectWindows(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    NSMutableSet *windows = [NSMutableSet set];
+    // iOS 15+ 弃用 app.windows，统一从 connectedScenes 取窗口
+    for (UIScene *sc in app.connectedScenes)
+        if ([sc respondsToSelector:@selector(windows)])
+            for (UIWindow *w in [(id)sc windows]) [windows addObject:w];
+    return windows;
 }
 
-// 锚点：优先 CSProminentDisplayView（iOS17 共同父容器，继承锁屏 transform），
-// 其次多条时间 label 父链的最近共同祖先，再次全屏祖先，最后最佳 window。
-static UIView *BTFindAnchor(void) {
-    CGFloat screenH = [UIScreen mainScreen].bounds.size.height;
+static UIWindow *bestDisplayWindow(void) {
+    UIWindow *best = nil;
+    for (UIWindow *w in collectWindows()) {
+        if (w.isHidden) continue;
+        if (!best || w.bounds.size.height > best.bounds.size.height) best = w;
+    }
+    return best;
+}
 
-    // 1) 直接按类名找 CSProminentDisplayView / CSProminentTimeView
-    for (NSString *clsName in @[@"CSProminentDisplayView", @"CSProminentTimeView"]) {
-        Class cls = NSClassFromString(clsName);
-        if (!cls) continue;
-        for (UIWindow *win in BTCollectWindows()) {
-            NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
-            while (stack.count) {
-                UIView *v = stack.lastObject; [stack removeLastObject];
-                if ([v isKindOfClass:cls] && v.bounds.size.height > 0) {
-                    return BTVisibleAnchor(v);
-                }
-                for (UIView *sub in v.subviews) [stack addObject:sub];
+// ===================== 文本刷新 =====================
+static void refreshTexts(void) {
+    if (gTimeActive == 0) restoreNativeTime();   // 时间1 关闭：每次刷新兜底恢复原生时间
+    if (gHourLabel) {
+        if (gTimeActive == 0) {
+            // 时间1 关闭：不显示时间
+            gHourLabel.hidden = YES;
+            if (gMinuteLabel) gMinuteLabel.hidden = YES;
+        } else if (gTimeActive == 1 && gTimeSplit) {
+            // 时间1 拆分：时钟 / 分钟两个独立标签，中间不显示冒号
+            gHourLabel.hidden = NO;
+            gHourLabel.text = ltHourString();
+            if (gMinuteLabel) { gMinuteLabel.hidden = NO; gMinuteLabel.text = ltMinuteString(); }
+        } else {
+            // 时间1 合并：完整时间（带冒号），分钟标签隐藏
+            gHourLabel.hidden = NO;
+            gHourLabel.text = ltTimeString();
+            if (gMinuteLabel) gMinuteLabel.hidden = YES;
+        }
+    }
+    if (!gDateWeekEnabled) {
+        // 日期星期关闭兜底：强制隐藏自定义日期/星期/农历（防 applyStyles 之外的重显示路径）
+        if (gDateLabel) gDateLabel.hidden = YES;
+        if (gWeekLabel) gWeekLabel.hidden = YES;
+        if (gLunarLabel) gLunarLabel.hidden = YES;
+    }
+    if (gDateLabel) gDateLabel.text = ltDateString(gDateWeekEnglish, gDateCompact);
+    if (gWeekLabel) gWeekLabel.text = ltWeekdayString(gWeekPrefix, gDateWeekEnglish);
+    // 农历：仅在日期组总开关 + 农历子开关都开启时显示；按“天”缓存，跨天自动重算
+    if (gLunarLabel) {
+        if (gDateWeekEnabled && gLunarEnabled) {
+            NSDateComponents *dc = [[NSCalendar currentCalendar]
+                components:NSCalendarUnitDay fromDate:[NSDate date]];
+            if (dc.day != gCachedLunarDay) {
+                gCachedLunarDay = dc.day;
+                gCachedLunarText = ltLunarCarrierDateString() ?: @"";
             }
+            gLunarLabel.text = gCachedLunarText;
+            gLunarLabel.hidden = (gCachedLunarText.length == 0);
+        } else {
+            gLunarLabel.hidden = YES;
         }
     }
-
-    // 2) 收集所有大时间 label 父链，取最近共同祖先
-    NSMutableArray<NSArray<UIView *> *> *chains = [NSMutableArray array];
-    UILabel *firstLabel = nil;
-    for (UIWindow *win in BTCollectWindows()) {
-        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
-        while (stack.count) {
-            UIView *v = stack.lastObject; [stack removeLastObject];
-            if ([v isKindOfClass:[UILabel class]]) {
-                UILabel *lab = (UILabel *)v;
-                if (BTMatchesTimeText(BTLabelText(lab)) && lab.font.pointSize >= 50) {
-                    [chains addObject:BTSuperviewChain(lab)];
-                    if (!firstLabel) firstLabel = lab;
-                }
-            }
-            for (UIView *sub in v.subviews) [stack addObject:sub];
-        }
-    }
-    UIView *common = BTCommonAncestorOfChains(chains);
-    if (common && common.bounds.size.height >= screenH * 0.50) return BTVisibleAnchor(common);
-    if (firstLabel) return BTVisibleAnchor(BTFullscreenAncestor(firstLabel));
-
-    // 3) 兜底
-    return BTBestDisplayWindow();
-}
-
-#pragma mark - 颜色
-
-static UIColor *BTColorFromHex(NSString *hex) {
-    NSString *h = [hex stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (h.length == 0) h = @"FFFFFF";
-    if ([h hasPrefix:@"#"]) h = [h substringFromIndex:1];
-    if (h.length == 3) {
-        unichar r = [h characterAtIndex:0], g = [h characterAtIndex:1], b = [h characterAtIndex:2];
-        h = [NSString stringWithFormat:@"%C%c%c%c%c%c", r, r, g, g, b, b];
-    }
-    unsigned int rgb = 0;
-    [[NSScanner scannerWithString:h] scanHexInt:&rgb];
-    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
-                           green:((rgb >> 8) & 0xFF) / 255.0
-                            blue:(rgb & 0xFF) / 255.0 alpha:1.0];
-}
-
-#pragma mark - 容器 / label
-
-static void BTCacheNativeMetrics(UIView *anchor) {
-    if (!anchor) return;
-    for (UIWindow *win in BTCollectWindows()) {
-        UILabel *native = BTFindNativeTimeLabel(win);
-        if (native) {
-            CGRect inAnchor = [anchor convertRect:native.bounds fromView:native];
-            if (inAnchor.size.height > 0) {
-                gCachedNativeTopY = inAnchor.origin.y;
-                gCachedNativeSize = native.font.pointSize;
-                BTLogAlways(@"[BT] 原生大时钟 frame-in-anchor=%@ size=%.1f",
-                            NSStringFromCGRect(inAnchor), gCachedNativeSize);
-            }
-            break;
-        }
+    layoutDateWeekViews(0);   // 文字更新后按右缘重新布局（修复英文/中文切换错位）
+    if (gCustomLabel) {
+        gCustomLabel.text = gCustomText;
+        gCustomLabel.hidden = (gCustomText.length == 0);
     }
 }
 
-static void BTEnsureContainer(void) {
-    if (gContainer) return;
-    UIView *anchor = BTFindAnchor();
-    if (!anchor) { BTLogAlways(@"[BT] ERR 找不到挂载锚点"); return; }
-    gAnchorView = anchor;
-    BTCacheNativeMetrics(anchor);
+// ===================== 原生视图隐藏（遍历兜底） =====================
+// 隐藏标记：精确记录被本插件隐藏的原生 label，恢复时按标记 + 文本双保险（text 变化/格式不匹配也能恢复）
+static void *kLTTimeHiddenKey    = &kLTTimeHiddenKey;
+static void *kLTDateHiddenKey    = &kLTDateHiddenKey;
+static void *kLTWeekHiddenKey    = &kLTWeekHiddenKey;
 
-    gContainer = [[UIView alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    gContainer.backgroundColor = [UIColor clearColor];
-    gContainer.userInteractionEnabled = NO;
-    gContainer.clipsToBounds = NO;
-    gContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [anchor addSubview:gContainer];
+static void dumpAndHideNative(void) {
+    if (!prefEnabled()) return;
+    BOOL diag = (gDiagRound < 10);
+    int hidden = 0;
 
-    gTimeLabel = [[UILabel alloc] init];
-    gTimeLabel.backgroundColor = [UIColor clearColor];
-    gTimeLabel.textAlignment = NSTextAlignmentCenter;
-    gTimeLabel.adjustsFontSizeToFitWidth = NO;
-    gTimeLabel.clipsToBounds = NO;
-    [gContainer addSubview:gTimeLabel];
-
-    BTLogAlways(@"[BT] OK 容器挂载 anchor=%@ bounds=%@",
-                NSStringFromClass(anchor.class), NSStringFromCGRect(anchor.bounds));
-}
-
-static void BTRelinkIfNeeded(void) {
-    if (!gContainer) return;
-    if (gContainer.window) return;
-    UIView *anchor = BTFindAnchor();
-    if (!anchor) return;
-    gAnchorView = anchor;
-    gContainer.frame = [UIScreen mainScreen].bounds;
-    gContainer.clipsToBounds = NO;
-    [anchor addSubview:gContainer];
-    BTLogAlways(@"[BT] RELINK anchor=%@", NSStringFromClass(anchor.class));
-}
-
-// 应用样式（必须主线程）
-static void BTApplyStyles(void) {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ BTApplyStyles(); });
-        return;
-    }
-    if (![BTConfig enabled]) {
-        gContainer.hidden = YES;
-        return;
-    }
-
-    [[BTFontEngine shared] registerAllFonts];
-    BTEnsureContainer();
-    BTRelinkIfNeeded();
-    if (!gContainer) return;
-
-    gContainer.hidden = NO;
-    [gContainer.superview bringSubviewToFront:gContainer];
-
-    CGFloat screenW = [UIScreen mainScreen].bounds.size.width;
-
-    CGFloat size = [BTConfig fontSize];
-    if (gCachedNativeSize > 0 && fabs(size - 84.0) < 0.1) size = gCachedNativeSize;
-
-    double hAxis = [BTConfig heightAxis];
-    double wAxis = [BTConfig widthAxis];
-    double wgtAxis = [BTConfig weightAxis];
-
-    UIFont *font = [[BTFontEngine shared] fontForFile:[BTConfig fontFile]
-                                                 size:size
-                                           heightAxis:hAxis
-                                            widthAxis:wAxis
-                                           weightAxis:wgtAxis];
-    gTimeLabel.font = font;
-    gTimeLabel.textColor = BTColorFromHex([BTConfig colorHex]);
-
-    CGFloat centerX = screenW * [BTConfig centerX];
-    CGFloat topY = [BTConfig topY];
-    if (gCachedNativeTopY >= 0 && fabs(topY - 118.0) < 0.1) topY = gCachedNativeTopY;
-
-    CGFloat heightScale = hAxis / 100.0;
-    CGFloat labelH = size * 1.5 * heightScale;
-    gTimeLabel.frame = CGRectMake(0, topY, screenW, labelH);
-    gTimeLabel.center = CGPointMake(centerX, topY + labelH / 2.0);
-
-    BTLog(@"[BT] apply size=%.1f h=%.0f w=%.0f wgt=%.0f topY=%.1f font=%@",
-          size, hAxis, wAxis, wgtAxis, topY, font.fontName);
-}
-
-static void BTRefreshText(void) {
-    if (!gTimeLabel) return;
-    gTimeLabel.text = BTTimeString();
-}
-
-#pragma mark - 隐藏原生时间（仅 CoverSheet 窗口，关联对象标记，防误隐藏桌面/弹窗）
-
-static void BTHideNativeTime(void) {
-    if (![BTConfig enabled]) return;
-    for (UIWindow *win in BTCollectWindows()) {
+    for (UIWindow *win in collectWindows()) {
+        // 只处理锁屏封面窗口：避免把桌面 / 系统弹窗（如低电量弹窗“电池电量低”）/ 通知
+        // 窗口里的文字误当原生时间/日期隐藏（v72 实测桌面时间与弹窗文字被误隐藏）
         if (![NSStringFromClass([win class]) containsString:@"CoverSheet"]) continue;
-        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
         while (stack.count) {
             UIView *v = stack.lastObject; [stack removeLastObject];
-            if (v == gContainer || v == gTimeLabel) continue;
-            if (BTIsStatusBarOrSwitcher(v)) {
+
+            // 跳过自定义视图
+            if (v == gContainer || v == gHourLabel || v == gMinuteLabel ||
+                v == gDateLabel || v == gWeekLabel || v == gCustomLabel) continue;
+            // 状态栏与切换器窗口不处理（状态栏时间归其它插件）
+            if (isStatusBarOrSwitcher(v)) {
                 for (UIView *sub in v.subviews) [stack addObject:sub];
                 continue;
             }
@@ -341,16 +884,65 @@ static void BTHideNativeTime(void) {
                 for (UIView *sub in v.subviews) [stack addObject:sub];
                 continue;
             }
+
             UILabel *lab = (UILabel *)v;
-            NSString *text = BTLabelText(lab);
+            NSString *text = labelText(lab);
+            // 排除状态栏时间：换算到所属窗口的全局坐标再判断局部 y
             UIWindow *labWin = lab.window;
             CGPoint originInWindow = labWin ? [lab convertPoint:CGPointZero toView:labWin] : lab.frame.origin;
             BOOL inStatusBar = (originInWindow.y < 50);
-            if (!inStatusBar && BTMatchesTimeText(text) && lab.font.pointSize >= 50) {
-                if (!lab.isHidden) {
-                    objc_setAssociatedObject(lab, kBTTimeHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    lab.hidden = YES;
-                    BTLogAlways(@"[BT] HIDE native label text=%@ cls=%@", text, NSStringFromClass(lab.class));
+            // 时间仅在时间1 开关开启时隐藏（关闭则保留原生时间，v78 修复）；日期 / 星期仅在日期星期总开关开启时隐藏
+            BOOL hitTime = !inStatusBar && gTimeActive != 0 && matchesTimeText(text);
+            BOOL hitDateWeek = !inStatusBar && gDateWeekEnabled &&
+                               (matchesDateText(text) || matchesWeekText(text));
+            BOOL hit = hitTime || hitDateWeek;
+
+            if (diag && hit) {
+                writeLog([NSString stringWithFormat:
+                    @"[DIAG] text=%@ frame=%@ font=%@ path=%@",
+                    text, NSStringFromCGRect(lab.frame),
+                    lab.font.description, viewPath(lab)]);
+            }
+            if (hit && !lab.isHidden) {
+                if (hitTime) objc_setAssociatedObject(lab, kLTTimeHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (matchesDateText(text)) objc_setAssociatedObject(lab, kLTDateHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (matchesWeekText(text)) objc_setAssociatedObject(lab, kLTWeekHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                lab.hidden = YES;
+                hidden++;
+                writeLog([NSString stringWithFormat:
+                    @"[HIDE] %@ text=%@", NSStringFromClass([lab class]), text]);
+            }
+
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+    }
+    if (hidden > 0) writeLog([NSString stringWithFormat:@"[SWEEP] hidden=%d", hidden]);
+    if (diag) gDiagRound++;
+}
+
+// 恢复原生时间：按隐藏标记（kLTTimeHiddenKey）精确恢复，另以文本匹配兜底（兼容无标记的旧隐藏）
+static void restoreNativeTime(void) {
+    for (UIWindow *win in collectWindows()) {
+        if (![NSStringFromClass([win class]) containsString:@"CoverSheet"]) continue;
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if (isStatusBarOrSwitcher(v)) {
+                for (UIView *sub in v.subviews) [stack addObject:sub];
+                continue;
+            }
+            if ([v isKindOfClass:[UILabel class]]) {
+                UILabel *lab = (UILabel *)v;
+                NSString *text = labelText(lab);
+                UIWindow *labWin = lab.window;
+                CGPoint originInWindow = labWin ? [lab convertPoint:CGPointZero toView:labWin] : lab.frame.origin;
+                BOOL inStatusBar = (originInWindow.y < 50);
+                BOOL marked = (objc_getAssociatedObject(lab, kLTTimeHiddenKey) != nil);
+                if (!inStatusBar && lab.isHidden && (marked || matchesTimeText(text))) {
+                    lab.hidden = NO;
+                    if (marked) objc_setAssociatedObject(lab, kLTTimeHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    writeLog([NSString stringWithFormat:@"[RESTORE-TIME] %@ text=%@",
+                              NSStringFromClass([lab class]), text]);
                 }
             }
             for (UIView *sub in v.subviews) [stack addObject:sub];
@@ -358,116 +950,1248 @@ static void BTHideNativeTime(void) {
     }
 }
 
-// 恢复原生时间（关闭总开关时）
-static void BTRestoreNativeTime(void) {
-    for (UIWindow *win in BTCollectWindows()) {
+// 日期 / 星期总开关关闭时，仅恢复被隐藏的原生日期与星期标签（时间标签仍由本插件接管）
+// 中文（!DateWeekEnglish）时独立星期 label（"周日"）不恢复：原生整行日期已含星期，避免重复显示；
+// 英文（日期不含星期）时才恢复独立星期。
+static void restoreDateWeekNative(void) {
+    BOOL restoreWeek = (gDateWeekEnglish == 1);
+    for (UIWindow *win in collectWindows()) {
         if (![NSStringFromClass([win class]) containsString:@"CoverSheet"]) continue;
-        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if (isStatusBarOrSwitcher(v)) {
+                for (UIView *sub in v.subviews) [stack addObject:sub];
+                continue;
+            }
+            // v58：恢复日期容器本身（v57 只恢复 label，容器 hidden=1 时仍不可见 → 关闭开关后原生日期不显示的漏网链）
+            NSString *cls = NSStringFromClass([v class]);
+            if ([cls rangeOfString:@"CSProminentSubtitleDateView"].location != NSNotFound && v.isHidden) {
+                v.hidden = NO;
+                writeLog(@"[RESTORE-DATE-VIEW] 已恢复日期容器");
+            }
+            if ([v isKindOfClass:[UILabel class]]) {
+                UILabel *lab = (UILabel *)v;
+                NSString *text = labelText(lab);
+                UIWindow *labWin = lab.window;
+                CGPoint originInWindow = labWin ? [lab convertPoint:CGPointZero toView:labWin] : lab.frame.origin;
+                BOOL inStatusBar = (originInWindow.y < 50);
+                BOOL markedDate = (objc_getAssociatedObject(lab, kLTDateHiddenKey) != nil);
+                BOOL markedWeek = (objc_getAssociatedObject(lab, kLTWeekHiddenKey) != nil);
+                if (!inStatusBar && lab.isHidden) {
+                    BOOL hitDate = markedDate || matchesDateText(text);
+                    BOOL hitWeek = (markedWeek || matchesWeekText(text)) && restoreWeek;
+                    if (hitDate || hitWeek) {
+                        lab.hidden = NO;
+                        if (markedDate) objc_setAssociatedObject(lab, kLTDateHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        if (markedWeek) objc_setAssociatedObject(lab, kLTWeekHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        writeLog([NSString stringWithFormat:@"[RESTORE-DATE] %@ text=%@ restoreWeek=%d",
+                                  NSStringFromClass([lab class]), text, restoreWeek]);
+                    }
+                }
+            }
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+    }
+}
+
+// ===================== 锁屏附加元素隐藏：原生解锁提示容器 / 底部电量文字与电池图标 =====================
+static NSInteger gExtraDiagRound = 0;
+
+// 电量文字、原生解锁提示按总开关无条件隐藏；提示词按真机实证的两个专用容器整体隐藏，
+// 底部 CSStatusTextView 状态条内的电量文字与电池图标一并隐藏；其余非文本视图仍只诊断。
+// 通知列表 / 通知卡片内文本一律不参与提示词与电量规则（口径：不碰通知列表）。
+static void hideLockScreenExtras(void) {
+    if (!prefEnabled()) return;
+    BOOL diag = (gExtraDiagRound < 10);
+
+    for (UIWindow *win in collectWindows()) {
+        NSString *winCls = NSStringFromClass([win class]);
+        // 只处理锁屏封面窗口：桌面 / 系统弹窗（低电量弹窗等）/ 通知窗口一律不碰，
+        // 否则“电池电量低”“取消/好”等弹窗文字会被电量/提示词规则误隐藏（v72 实测弹窗文字消失）
+        if (![winCls containsString:@"CoverSheet"]) continue;
+        // 锁屏封面窗口即使在 hidden 态也遍历并隐藏（插电/亮屏瞬间充电图标可能在窗口 hidden 翻转时
+        // 透出；若按 old 逻辑跳过 hidden 窗口，重新可见时内容未被覆盖隐藏，用户可见充电图标）。
+        // 其余窗口（桌面 / 通知 / 切换器）已在上方跳过，不存在跳过 hidden 的窗口。
+        BOOL coverSheetWin = YES;
+        // 充电图标诊断只看锁屏封面窗口，排除桌面 SBHomeScreenWindow 与通知/切换器窗口，避免桌面图标刷屏误藏
+        BOOL lockWindow = coverSheetWin;
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if (v == gContainer || v == gHourLabel || v == gMinuteLabel ||
+                v == gDateLabel || v == gWeekLabel || v == gCustomLabel) {
+                for (UIView *sub in v.subviews) [stack addObject:sub];
+                continue;
+            }
+            if (isStatusBarOrSwitcher(v)) {
+                for (UIView *sub in v.subviews) [stack addObject:sub];
+                continue;
+            }
+
+            NSString *cls = NSStringFromClass([v class]);
+
+            // 容器级：原生提示词专用容器整体隐藏。系统重建实例 / 重设文本 / 重排后会再次把
+            // 容器置回可见，这里每轮都强制 hidden=YES（不再因已隐藏而跳过），压住挂载到
+            // 布局回调之间可能透出的一帧。
+            if (isHintContainerClass(cls)) {
+                if (!v.isHidden) {
+                    v.hidden = YES;
+                    if (diag) writeLog([NSString stringWithFormat:@"[HIDE-HINT-CONTAINER] %@", cls]);
+                } else {
+                    // 已被 hook 置隐，仍持续兜底，避免系统在别处复位
+                    v.hidden = YES;
+                }
+                for (UIView *sub in v.subviews) [stack addObject:sub];
+                continue;
+            }
+
+            UIWindow *vWin = v.window;
+            CGPoint originInWindow = vWin ? [v convertPoint:CGPointZero toView:vWin] : v.frame.origin;
+            BOOL inStatusBar = (originInWindow.y < 50);
+            CGFloat winH = win.bounds.size.height;
+            // 屏幕底部区域（“编辑”等短词提示只在底部出现，避免误伤通知/桌面同名按钮）
+            BOOL inBottomArea = !inStatusBar && originInWindow.y > winH * 0.62;
+            // 屏幕中下部（充电大图标 / 电量文字通常出现在中部偏下）
+            BOOL inChargeArea = !inStatusBar && originInWindow.y > winH * 0.25;
+
+            NSString *text = [v isKindOfClass:[UILabel class]] ? labelText((UILabel *)v) : viewText(v);
+            BOOL hasText = text.length > 0;
+            BOOL inHint = insideHintContainer(v);
+            BOOL inBatteryChain = insideBatteryStatusChain(v);
+            BOOL inNotification = insideNotificationChain(v);
+
+            if (hasText && !inNotification) {
+                // 提示词：位于实证提示容器内的标签绕过状态栏/底部坐标限制；容器外仍按原规则位置限定
+                BOOL hitHint = matchesUnlockHintText(text) &&
+                               (inHint || (!inStatusBar && (!isShortUnlockKeyword(text) || inBottomArea)));
+                // 电量文字：底部状态条内无条件隐藏；其余位置排除状态栏
+                BOOL hitBattery = matchesBatteryPercentText(text) &&
+                                   (inBatteryChain || !inStatusBar);
+                if (diag && (hitHint || hitBattery)) {
+                    writeLog([NSString stringWithFormat:
+                        @"[EXTRA-DIAG] label=%@ text=%@ frame=%@ inHint=%d inBattery=%d path=%@",
+                        cls, text, NSStringFromCGRect(v.frame), inHint, inBatteryChain, viewPath(v)]);
+                }
+                if (hitHint || hitBattery) {
+                    // 容器内提示词即使自身已置隐也持续兜底；其余标签仅在未隐藏时写入，避免重复日志刷屏
+                    if (inHint || !v.isHidden) {
+                        v.hidden = YES;
+                        if (diag) writeLog([NSString stringWithFormat:@"[HIDE-EXTRA] %@ text=%@", cls, text]);
+                    }
+                }
+            } else if (inBatteryChain && [v isKindOfClass:[UIImageView class]] &&
+                       v.bounds.size.width >= 8 && v.bounds.size.height >= 8) {
+                // 真机实证：CSStatusTextView 内 27×36 UIImageView 即底部电池图标，直接隐藏叶子视图
+                if (!v.isHidden) {
+                    v.hidden = YES;
+                    writeLog([NSString stringWithFormat:
+                        @"[HIDE-BATTERY-ICON] %@ frame=%@ path=%@",
+                        cls, NSStringFromCGRect(v.frame), viewPath(v)]);
+                }
+            } else if (lockWindow &&
+                       [v isKindOfClass:[UIImageView class]] &&
+                       v.bounds.size.width >= 16 && v.bounds.size.height >= 16) {
+                // 充电大图标仅诊断，不再隐藏：v43 起取消充电隐藏专项（此前反复失败且引发布局死机），
+                // 提示容器整体隐藏仍会盖住绝大多数情况；此处保留前 10 轮诊断供真机确认容器恢复节奏。
+                UIImageView *iv = (UIImageView *)v;
+                CGSize imgSize = iv.image.size;
+                BOOL inWidget = insideWidgetContainer(v);
+                BOOL inQuick = insideQuickActions(v);
+                BOOL inNotif = insideNotificationChain(v);
+                if (diag) {
+                    writeLog([NSString stringWithFormat:
+                        @"[CHARGE-DIAG] view=%@ frame=%@ hidden=%d alpha=%.2f img=(%.0f,%.0f) inHint=%d inCharge=%d inWidget=%d inQuick=%d inNotif=%d path=%@",
+                        cls, NSStringFromCGRect(v.frame), v.isHidden, v.alpha,
+                        imgSize.width, imgSize.height,
+                        inHint ? 1 : 0, inChargeArea ? 1 : 0,
+                        inWidget ? 1 : 0, inQuick ? 1 : 0, inNotif ? 1 : 0, viewPath(v)]);
+                }
+            }
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+    }
+
+    // 已移除锁头样式（序列帧 / 完全隐藏）与失败抖动逻辑；锁头只保留系统原样 + 位置 / 缩放。
+
+    if (diag) gExtraDiagRound++;
+}
+
+// 关闭插件时恢复被隐藏的提示词容器、提示/电量文字与底部电池图标
+static void restoreLockScreenExtras(void) {
+    for (UIWindow *win in collectWindows()) {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if (isStatusBarOrSwitcher(v)) {
+                for (UIView *sub in v.subviews) [stack addObject:sub];
+                continue;
+            }
+            NSString *cls = NSStringFromClass([v class]);
+            if (isHintContainerClass(cls)) {
+                v.hidden = NO;
+            } else if (v.isHidden) {
+                BOOL inBatteryChain = insideBatteryStatusChain(v);
+                BOOL inHint = insideHintContainer(v);
+                // 恢复被隐藏的底部电池图标 / 充电大图标叶子（UIImageView），以及提示词 / 电量文字；
+                // 提示容器内被整体隐藏的 SBUILegibilityLabel（充电文字+电池图标复合视图）一并恢复
+                if ((inBatteryChain || inHint) && [v isKindOfClass:[UIImageView class]]) {
+                    v.hidden = NO;
+                } else if (inHint && [cls isEqualToString:@"SBUILegibilityLabel"]) {
+                    v.hidden = NO;
+                } else {
+                    NSString *text = viewText(v);
+                    if (text.length && (matchesUnlockHintText(text) || matchesBatteryPercentText(text))) {
+                        v.hidden = NO;
+                    }
+                }
+            }
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+    }
+}
+
+// ===================== 读取原生控件相关偏好 =====================
+static void readWidgetOffsets(void) {
+    NSDictionary *prefs = loadPrefs();
+    gWidgetOffset = readFloat(prefs, @"WidgetOffset", 0);
+    // 锁头位置合并项 LockXY = “X,Y”；兼容旧独立 LockX / LockY 单键；0 表示该轴沿用系统原位
+    readXY(prefs, @"Lock", 0, 0, &gLockX, &gLockY);
+    gLockScale = readFloat(prefs, @"LockScale", 1.0);
+    if (gLockScale <= 0) gLockScale = 1.0;
+}
+
+// 锁屏小组件承载视图识别：真机日志实证 CSProminentEmptyElementView；同类名前缀兜底；
+// 明确排除通知列表 / 通知计数指示器（只移动小组件卡片，不碰通知）。
+static BOOL isWidgetContainerClass(UIView *v) {
+    NSString *cls = NSStringFromClass([v class]);
+    if ([cls containsString:@"Notification"] || [cls containsString:@"CountIndicator"]) return NO;
+    if ([cls isEqualToString:@"CSProminentEmptyElementView"]) return YES;
+    if ([cls hasPrefix:@"CSProminentEmpty"]) return YES;
+    return NO;
+}
+
+// 是否位于系统原生锁屏小组件卡片内部（沿父链查找）：用于充电大图标隐藏时排除 widget 内部图片，
+// 避免把小组件预览图当充电图标误隐藏。
+static BOOL insideWidgetContainer(UIView *v) {
+    UIView *p = v.superview;
+    while (p) {
+        NSString *cls = NSStringFromClass([p class]);
+        if ([cls hasPrefix:@"CSProminentEmpty"]) return YES;
+        if ([cls containsString:@"Notification"] || [cls containsString:@"CountIndicator"]) return NO;
+        p = p.superview;
+    }
+    return NO;
+}
+
+// 首次记录并返回系统原始 frame；之后一直以它为基准叠加偏移，不在已移动 frame 上重复累加。
+// 新实例 didMoveToWindow 可能早于首次布局、frame 仍为零尺寸，此时不缓存，避免污染基准。
+static CGRect widgetOriginalFrame(UIView *v) {
+    NSValue *cached = objc_getAssociatedObject(v, kWidgetOriginalFrameKey);
+    if ([cached isKindOfClass:[NSValue class]]) return cached.CGRectValue;
+    CGRect orig = v.frame;
+    if (orig.size.width > 1 && orig.size.height > 1) {
+        objc_setAssociatedObject(v, kWidgetOriginalFrameKey,
+                                 [NSValue valueWithCGRect:orig], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return orig;
+}
+
+// 把视图恢复到缓存的系统原始 frame（偏移为 0 或插件关闭时调用）
+static void restoreWidgetFrame(UIView *v) {
+    NSValue *cached = objc_getAssociatedObject(v, kWidgetOriginalFrameKey);
+    if ([cached isKindOfClass:[NSValue class]]) {
+        CGRect orig = cached.CGRectValue;
+        if (!CGRectEqualToRect(v.frame, orig)) v.frame = orig;
+    }
+}
+
+// 对单个小组件视图套用偏移：y = 系统原始 y + WidgetOffset（叠加，兼容旧行为）。
+// X / 宽 / 高始终跟随系统当前布局，避免与系统约束打架两帧来回抖动。
+static void applyWidgetOffset(UIView *v) {
+    if (!prefEnabled()) { restoreWidgetFrame(v); return; }
+    if (!isWidgetContainerClass(v)) return;
+
+    if (!gTrackedWidgets) gTrackedWidgets = [NSHashTable weakObjectsHashTable];
+    [gTrackedWidgets addObject:v];
+
+    if (gWidgetOffset == 0) { restoreWidgetFrame(v); return; }
+
+    CGRect orig = widgetOriginalFrame(v);
+    if (orig.size.width < 1 || orig.size.height < 1) {
+        NSValue *cached = objc_getAssociatedObject(v, kWidgetOriginalFrameKey);
+        if (![cached isKindOfClass:[NSValue class]]) return;
+        orig = cached.CGRectValue;
+    }
+    CGRect nf = v.frame;
+    nf.origin.y = orig.origin.y + gWidgetOffset;
+    if (!CGRectEqualToRect(v.frame, nf)) v.frame = nf;
+
+    if (gWidgetDiagCount < 10) {
+        gWidgetDiagCount++;
+        writeLog([NSString stringWithFormat:
+            @"[WIDGET] %@ off=%.1f orig=%@ frame=%@",
+            NSStringFromClass([v class]), gWidgetOffset,
+            NSStringFromCGRect(orig), NSStringFromCGRect(v.frame)]);
+    }
+}
+
+// ===================== 原生锁头图标（LOCKGlyph）位置 / 缩放 =====================
+static void *kLockOriginalCenterKey = &kLockOriginalCenterKey;
+static void *kLockOriginalTransformKey = &kLockOriginalTransformKey;
+static void *kLockOriginalFrameKey = &kLockOriginalFrameKey;
+
+// 锁头视图识别：真机日志（BigTime(5).log）实证 iOS17 真实类为 SBUIProudLockIconView；
+// 其余为候选兜底。排除锁屏大容器 / 控制器。
+static BOOL isLockGlyphClass(UIView *v) {
+    NSString *cls = NSStringFromClass([v class]);
+    if ([cls containsString:@"LockScreen"] && ![cls containsString:@"LockGlyph"]) return NO;
+    NSArray *tags = @[@"SBUIProudLockIconView", @"LockGlyph", @"LockScreenLock",
+                      @"CSLockGlyph", @"SBFLockScreenLock", @"LockIconView"];
+    for (NSString *t in tags) if ([cls containsString:t]) return YES;
+    return NO;
+}
+
+// 仅在视图已挂载、尺寸合法时缓存原始 center / transform / frame；动画早期零尺寸不缓存，避免污染基准。
+static void lockOriginalState(UIView *v) {
+    if (!v.window || v.bounds.size.width < 1 || v.bounds.size.height < 1) return;
+    if (!objc_getAssociatedObject(v, kLockOriginalCenterKey)) {
+        objc_setAssociatedObject(v, kLockOriginalCenterKey,
+                                 [NSValue valueWithCGPoint:v.center], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(v, kLockOriginalTransformKey,
+                                 [NSValue valueWithCGAffineTransform:v.transform], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(v, kLockOriginalFrameKey,
+                                 [NSValue valueWithCGRect:v.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+static void restoreLockGlyph(UIView *v) {
+    NSValue *c = objc_getAssociatedObject(v, kLockOriginalCenterKey);
+    NSValue *t = objc_getAssociatedObject(v, kLockOriginalTransformKey);
+    if ([c isKindOfClass:[NSValue class]]) v.center = c.CGPointValue;
+    if ([t isKindOfClass:[NSValue class]]) v.transform = t.CGAffineTransformValue;
+    v.hidden = NO;
+}
+
+// 套用锁头位置 / 缩放：LockXY 各分量为 0 表示该轴沿用系统原位；缩放默认 1 不变形。
+// 位移走 transform 平移，不 hook setFrame:/setCenter:，不沿父链回溯隐藏；基准全部来自已缓存的系统锁头原始 center / frame / transform。
+static void applyLockGlyph(UIView *v) {
+    if (!prefEnabled()) { restoreLockGlyph(v); return; }
+    if (!isLockGlyphClass(v)) return;
+    // 解锁动画期间暂停位置/缩放套用，保持系统原位，飞散动画从原位开始
+    if (gLockUnlockAnimLockout) return;
+    lockOriginalState(v);
+
+    if (!gTrackedLocks) gTrackedLocks = [NSHashTable weakObjectsHashTable];
+    [gTrackedLocks addObject:v];
+
+    NSValue *cc = objc_getAssociatedObject(v, kLockOriginalCenterKey);
+    NSValue *fc = objc_getAssociatedObject(v, kLockOriginalFrameKey);
+    if (![cc isKindOfClass:[NSValue class]] || ![fc isKindOfClass:[NSValue class]]) return; // 基准尚未就绪
+    CGPoint origCenter = cc.CGPointValue;
+    CGRect origFrame = fc.CGRectValue;
+    NSValue *tc = objc_getAssociatedObject(v, kLockOriginalTransformKey);
+    CGAffineTransform origTransform = tc ? tc.CGAffineTransformValue : CGAffineTransformIdentity;
+
+    BOOL moveX = (gLockX != 0);
+    BOOL moveY = (gLockY != 0);
+
+    // 配置坐标按锁头自己所在窗口（SBCoverSheetWindow）坐标系给出，转换到锁头 superview 坐标系；
+    // 不能用 bestDisplayWindow（可能取到另一窗口，跨窗口转换会把 center 算到屏幕外）。
+    UIWindow *win = v.window;
+    CGFloat targetX = moveX ? gLockX : origCenter.x;
+    CGFloat targetY = moveY ? gLockY + origFrame.size.height / 2.0 : origCenter.y;
+    CGPoint target = CGPointMake(targetX, targetY);
+    if (win && v.superview) target = [v.superview convertPoint:target fromView:win];
+
+    // 系统原样显示，套用缩放 + 位置（v48 恢复：直接移动 center，transform 只做缩放）
+    v.hidden = NO;
+    v.transform = CGAffineTransformScale(origTransform, gLockScale, gLockScale);
+    if (moveX || moveY) v.center = target;
+
+    if (gLockDiagCount < 10) {
+        gLockDiagCount++;
+        // 打印子视图类名（iOS17 锁头内部结构实证：确认是否有 CA 包视图 / UIImageView，用于锁头替换方案）
+        NSMutableString *subs = [NSMutableString string];
+        for (UIView *sv in v.subviews) {
+            [subs appendFormat:@" %@(%@)", NSStringFromClass([sv class]), NSStringFromCGRect(sv.frame)];
+        }
+        writeLog([NSString stringWithFormat:
+            @"[LOCK-DIAG] %@ scale=%.2f origCenter=%@ center=%@ target=%@ frame=%@ subviews=%lu subs=%@ path=%@",
+            NSStringFromClass([v class]), gLockScale,
+            NSStringFromCGPoint(origCenter), NSStringFromCGPoint(v.center),
+            NSStringFromCGPoint(target),
+            NSStringFromCGRect(v.frame), (unsigned long)v.subviews.count, subs, viewPath(v)]);
+    }
+}
+
+// 先对已缓存的命中视图重放（视图脱离窗口树则从缓存剔除），再全树发现补充新实例
+static void replayCachedTracks(void) {
+    NSMutableArray *dead = [NSMutableArray array];
+    for (UIView *v in gTrackedWidgets) {
+        if (!v.window || !v.superview) { [dead addObject:v]; continue; }
+        applyWidgetOffset(v);
+    }
+    for (UIView *v in dead) [gTrackedWidgets removeObject:v];
+    [dead removeAllObjects];
+    for (UIView *v in gTrackedLocks) {
+        if (!v.window || !v.superview) { [dead addObject:v]; continue; }
+        applyLockGlyph(v);
+    }
+    for (UIView *v in dead) [gTrackedLocks removeObject:v];
+}
+
+static void sweepWidgetViews(void) {
+    if (!prefEnabled()) return;
+    replayCachedTracks();
+    for (UIWindow *win in collectWindows()) {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if (isWidgetContainerClass(v)) applyWidgetOffset(v);
+            else if (isLockGlyphClass(v)) applyLockGlyph(v);
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+    }
+}
+
+// 轻量重放：真实容器布局回调 / 定时器即时把既有 widget 与锁头位置套回；
+// 先重放缓存指针（不依赖重新类名发现），再全树补充，避免系统切换层级后一帧空隙闪回原生位置。
+static void reapplyTrackedWidgets(void) {
+    if (!prefEnabled()) return;
+    replayCachedTracks();
+    for (UIWindow *win in collectWindows()) {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if (isWidgetContainerClass(v)) applyWidgetOffset(v);
+            else if (isLockGlyphClass(v)) applyLockGlyph(v);
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+    }
+}
+
+// 插件关闭：把此前被移动过的小组件与锁头全部恢复系统原始 frame / center / transform，并清空缓存
+static void restoreAllWidgetFrames(void) {
+    for (UIView *v in gTrackedWidgets) restoreWidgetFrame(v);
+    for (UIView *v in gTrackedLocks) restoreLockGlyph(v);
+    [gTrackedWidgets removeAllObjects];
+    [gTrackedLocks removeAllObjects];
+    for (UIWindow *win in collectWindows()) {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if (isWidgetContainerClass(v)) restoreWidgetFrame(v);
+            else if (isLockGlyphClass(v)) restoreLockGlyph(v);
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+    }
+}
+
+// ===================== 挂载锚点 =====================
+// 技能 §4：优先挂时间/日期/星期的共同父容器，与原生同层级，继承锁屏抬起/上滑/视差 transform 动画；
+// 真机日志（v1.0.0-5）确认 iOS17 共同父容器为 CSProminentDisplayView（全屏、原点对齐屏幕）。
+// 共同父容器不是全屏级时，回退到靠近标签的第一个全屏祖先；最后才由调用方回退窗口。
+static UIView *findNativeAnchor(void) {
+    NSMutableArray<NSArray<UIView *> *> *chains = [NSMutableArray array];
+    UIView *timeLabel = nil;
+    UIView *firstLabel = nil;
+    BOOL diag = (gDiagRound < 10);
+    CGFloat screenH = [UIScreen mainScreen].bounds.size.height;
+
+    for (UIWindow *win in collectWindows()) {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
         while (stack.count) {
             UIView *v = stack.lastObject; [stack removeLastObject];
             if ([v isKindOfClass:[UILabel class]]) {
-                UILabel *lab = (UILabel *)v;
-                if (objc_getAssociatedObject(lab, kBTTimeHiddenKey)) {
-                    objc_setAssociatedObject(lab, kBTTimeHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    lab.hidden = NO;
+                NSString *text = labelText((UILabel *)v);
+                if (matchesTimeText(text) || matchesDateText(text) || matchesWeekText(text)) {
+                    [chains addObject:superviewChain(v)];
+                    if (!firstLabel) firstLabel = v;
+                    if (!timeLabel && matchesTimeText(text)) timeLabel = v;
+                    if (diag) {
+                        writeLog([NSString stringWithFormat:
+                            @"[ANCHOR-DIAG] text=%@ label=%@ directParent=%@\n  chain=%@",
+                            text, NSStringFromClass([v class]),
+                            NSStringFromClass([v.superview class]),
+                            describeViewChain(v)]);
+                    }
                 }
             }
             for (UIView *sub in v.subviews) [stack addObject:sub];
         }
     }
+
+    UIView *common = commonAncestorOfChains(chains);
+    if (common && diag) {
+        writeLog([NSString stringWithFormat:
+            @"[COMMON-ANCESTOR] %@ frame=%@ bounds=%@ transform=(tx=%.1f,ty=%.1f)\n  chain=%@",
+            NSStringFromClass([common class]),
+            NSStringFromCGRect(common.frame), NSStringFromCGRect(common.bounds),
+            common.transform.tx, common.transform.ty, describeViewChain(common)]);
+    }
+
+    UIView *anchor = nil;
+    NSString *source = nil;
+    // 共同父容器达到全屏级（动画承载层）：直接挂它，同层级继承 transform
+    if (common && common.bounds.size.height >= screenH * 0.50) {
+        anchor = common;
+        source = @"common-ancestor";
+    } else if (timeLabel ?: firstLabel) {
+        anchor = fullscreenAncestor(timeLabel ?: firstLabel);
+        source = @"low-fullscreen";
+    }
+    // 避开 hidden=YES 的祖先子树，必要时上移到第一个可见全屏层
+    if (anchor) anchor = visibleAnchor(anchor);
+
+    if (anchor) {
+        writeLog([NSString stringWithFormat:
+            @"[ANCHOR-CHOICE] source=%@ anchor=%@ window=%@ bounds=%@",
+            source, NSStringFromClass([anchor class]),
+            NSStringFromClass([anchor.window class]),
+            NSStringFromCGRect(anchor.bounds)]);
+    }
+    return anchor;
 }
 
-#pragma mark - 定时器（0.12s 高频重放，对抗系统重置）
+static UILabel *makeLabel(void) {
+    UILabel *l = [[UILabel alloc] init];
+    l.backgroundColor = [UIColor clearColor];
+    l.textColor = [UIColor whiteColor];
+    l.adjustsFontSizeToFitWidth = NO;
+    l.textAlignment = NSTextAlignmentCenter;
+    return l;
+}
 
-static void BTStartTimer(void) {
+// 以 centerX 为文本水平中心点、topY 为顶部，整行宽铺满容器，文字向两侧展开居中
+static void placeCentered(UILabel *lab, CGFloat centerX, CGFloat topY, CGFloat height, CGFloat containerW) {
+    if (containerW <= 0) containerW = [UIScreen mainScreen].bounds.size.width;
+    lab.frame = CGRectMake(0, topY, containerW, height);
+    lab.textAlignment = NSTextAlignmentCenter;
+    lab.center = CGPointMake(centerX, topY + height / 2.0);
+}
+
+// 右对齐放置：rightX 为文本右边缘（右为基准，向左延伸），宽度自适应文字内容
+static void placeRightAligned(UILabel *lab, CGFloat rightX, CGFloat topY, CGFloat height, CGFloat containerW) {
+    if (containerW <= 0) containerW = [UIScreen mainScreen].bounds.size.width;
+    lab.textAlignment = NSTextAlignmentRight;
+    [lab sizeToFit];
+    CGRect f = lab.frame;
+    f.size.height = height;
+    f.origin.y = topY;
+    f.origin.x = rightX - f.size.width;
+    if (f.origin.x < 0) f.origin.x = 0;
+    lab.frame = f;
+}
+
+// 日期 / 星期 / 农历布局应用：用缓存参数重算位置与字体颜色（文字更新后调用，保证右缘/尺寸与当前文字一致）
+static void layoutDateWeekViews(CGFloat containerW) {
+    if (containerW <= 0) containerW = [UIScreen mainScreen].bounds.size.width;
+    if (gDateLabel) {
+        placeRightAligned(gDateLabel, gDateX, gDateY, gDateS + 10, containerW);
+        gDateLabel.font = gDateFont;
+        gDateLabel.textColor = gDateColor;
+    }
+    if (gWeekLabel) {
+        placeCentered(gWeekLabel, gWeekX, gWeekY, gWeekS + 10, containerW);
+        gWeekLabel.font = gWeekFont;
+        gWeekLabel.textColor = gWeekColor;
+    }
+    if (gLunarLabel) {
+        // 农历默认与日期同样右对齐（X 为右边缘），用户可在面板用独立 X/Y 调整；
+        // 也可把 LunarAlign 设为 center 走居中。这里统一右对齐，和日期成组。
+        placeRightAligned(gLunarLabel, gLunarX, gLunarY, gLunarS + 10, containerW);
+        gLunarLabel.font = gLunarFont;
+        gLunarLabel.textColor = gLunarColor;
+    }
+}
+
+static void ensureContainer(void) {
+    if (gContainer) return;
+
+    UIView *anchor = findNativeAnchor();
+    BOOL fellBackToWindow = NO;
+    if (!anchor) { anchor = bestDisplayWindow(); fellBackToWindow = YES; }
+    if (!anchor) { writeLog(@"[ERR] 找不到挂载锚点"); return; }
+
+    gAnchorView = anchor;
+    // 锚点（CSProminentDisplayView）bounds 只有约 693 高，而自定义文本标签 Y 可能落在屏幕底部；
+    // 容器取屏幕全屏尺寸、关闭裁剪，子视图超出锚点 bounds 仍可渲染，同时继续挂在动画锚点内跟随 transform。
+    gContainer = [[UIView alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    gContainer.backgroundColor = [UIColor clearColor];
+    gContainer.userInteractionEnabled = NO;
+    gContainer.clipsToBounds = NO;
+    gContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [anchor addSubview:gContainer];
+
+    gHourLabel = makeLabel();
+    gMinuteLabel = makeLabel();
+    gDateLabel = makeLabel();
+    gWeekLabel = makeLabel();
+    gLunarLabel = makeLabel();
+    gCustomLabel = makeLabel();
+    [gContainer addSubview:gHourLabel];
+    [gContainer addSubview:gMinuteLabel];
+    [gContainer addSubview:gDateLabel];
+    [gContainer addSubview:gWeekLabel];
+    [gContainer addSubview:gLunarLabel];
+    [gContainer addSubview:gCustomLabel];
+
+    writeLog([NSString stringWithFormat:
+        @"[OK]%s anchor=%@ window=%@ bounds=%@\n  anchor chain=%@",
+        fellBackToWindow ? " [FALLBACK-WINDOW]" : "",
+        NSStringFromClass([anchor class]),
+        NSStringFromClass([anchor.window class]),
+        NSStringFromCGRect(anchor.bounds),
+        describeViewChain(anchor)]);
+}
+
+// 锁屏视图重建后，容器脱离窗口树时重新挂回当前动画锚点
+static void relinkIfNeeded(void) {
+    if (!gContainer) return;
+    if (gContainer.window) return;
+
+    UIView *anchor = findNativeAnchor();
+    BOOL fellBackToWindow = NO;
+    if (!anchor) { anchor = bestDisplayWindow(); fellBackToWindow = YES; }
+    if (!anchor) return;
+
+    gAnchorView = anchor;
+    gContainer.frame = [UIScreen mainScreen].bounds;
+    gContainer.clipsToBounds = NO;
+    [anchor addSubview:gContainer];
+    writeLog([NSString stringWithFormat:
+        @"[RELINK]%s anchor=%@ window=%@",
+        fellBackToWindow ? " [FALLBACK-WINDOW]" : "",
+        NSStringFromClass([anchor class]), NSStringFromClass([anchor.window class])]);
+}
+
+// ===================== 样式应用（必须主线程） =====================
+static void applyStyles(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ applyStyles(); });
+        return;
+    }
+
+    NSDictionary *prefs = loadPrefs();
+    BOOL masterOn = prefEnabled();
+    if (!masterOn) {
+        // 关闭总开关：隐藏自定义容器，恢复系统原生时间/日期/星期、小组件、锁头与附加元素
+        gContainer.hidden = YES;
+        restoreNativeTime();
+        restoreDateWeekNative();
+        restoreAllWidgetFrames();
+        restoreLockScreenExtras();
+        return;
+    }
+
+    if (!gFontMap) registerCustomFonts();
+    ensureContainer();
+    relinkIfNeeded();
+    if (!gContainer) return;
+
+    gContainer.hidden = NO;
+    [gContainer.superview bringSubviewToFront:gContainer];
+
+    CGFloat containerW = gContainer.bounds.size.width;
+
+    // 日期 / 星期总开关（默认开启）：关闭仅恢复原生日期和星期，时间标签 / 自定义文本 / widget / 锁头照常
+    gDateWeekEnabled = (readInt(prefs, @"DateWeekEnabled", 1) != 0);
+    // 日期 / 星期共用英文开关；兼容旧独立 DateEnglish / WeekEnglish（任一为 1 视为开启）
+    int de = readInt(prefs, @"DateWeekEnglish", readInt(prefs, @"DateEnglish", 0));
+    int we = readInt(prefs, @"WeekEnglish", 0);
+    gDateWeekEnglish = (de == 1 || we == 1);
+    // 去月日开关（中文模式）：与英文开关互斥——英文开启时本开关自动失效（强制按英文显示）
+    gDateCompact = (readInt(prefs, @"DateCompact", 0) != 0) && !gDateWeekEnglish;
+
+    // ===================== BigTime 专属：锁屏大时间拉长（axs66 可变字体） =====================
+    // 沿用 LockTime 真机验证过的“隐藏原生大时钟 + 自建居中 label + 跟随锚点 transform”骨架，
+    // 只把字体换成 axs66.otf 的 HGHT/wdth/wght 可变轴，并把默认尺寸/位置对齐 iOS 原生大时钟。
+    // 这里不再使用 LockTime 的 TimeXY/TimeSizeWeight 双段那套，避免与 BigTime 面板键冲突。
+    gTimeActive = 1;                 // 始终激活自定义时间，驱动原生时间隐藏链路
+    gTimeSplit = NO;                 // 不拆分时钟/分钟，整行一个 label
+    gDateWeekEnabled = NO;           // BigTime 只要大时间：默认不渲染日期/星期/农历
+    gCustomText = @"";               // 不渲染自定义文本
+
+    // 系统原生小组件垂直偏移与锁头位置缩放（不影响自定义标签）
+    readWidgetOffsets();
+    sweepWidgetViews();
+    hideLockScreenExtras();
+
+    // —— 读取 BigTime 面板参数（缺省值与面板一致） ——
+    // 总开关沿用 LockTime 约定的 Enable 键（prefEnabled() 与各 hook 门控都读它），默认开。
+    BOOL btOn = prefEnabled();
+    CGFloat btHeight = (CGFloat)readFloat(prefs, @"BTHeight", 100.0);   // HGHT 高度轴 100~500
+    CGFloat btWidth  = (CGFloat)readFloat(prefs, @"BTWidth", 100.0);    // wdth 宽度轴 60~100
+    CGFloat btWeight = (CGFloat)readFloat(prefs, @"BTWeight", 400.0);   // wght 粗细轴 1~1000
+    CGFloat btSize   = (CGFloat)readFloat(prefs, @"BTFontSize", 84.0);  // 字号，原生大时钟约 84
+    CGFloat btCenterX = (CGFloat)readFloat(prefs, @"BTCenterX", 0.5);   // 水平中心比例 0.1~0.9
+    CGFloat btTopY   = (CGFloat)readFloat(prefs, @"BTTopY", 118.0);     // 顶部 Y（pt）
+    UIColor *btColor = parseHexColor(prefs[@"BTColorHex"] ?: @"FFFFFF", prefs, @"BTColorHex");
+    if (!btColor) btColor = [UIColor whiteColor];
+
+    if (!btOn) {
+        // 总开关关闭：隐藏自定义大时间，恢复系统原生时间
+        gHourLabel.hidden = YES;
+        gMinuteLabel.hidden = YES;
+        restoreNativeTime();
+    } else {
+        gHourLabel.hidden = NO;
+        gMinuteLabel.hidden = YES;
+
+        // 位置：centerX 为屏幕宽度比例，topY 为顶部；整行宽铺满容器，文字居中向两侧展开
+        CGFloat cx = btCenterX * containerW;
+        CGFloat labelH = btSize * 1.35;   // 给拉长后的字形留足纵向空间，避免裁切
+        placeCentered(gHourLabel, cx, btTopY, labelH, containerW);
+
+        // 字体：优先 axs66 可变字体（带 HGHT/wdth/wght 轴）；失败回退系统粗体，绝不崩
+        UIFont *vf = BTMakeVariableFont(btSize, btHeight, btWidth, btWeight);
+        if (vf) {
+            gHourLabel.font = vf;
+        } else {
+            gHourLabel.font = [UIFont systemFontOfSize:btSize weight:UIFontWeightSemibold];
+        }
+        gHourLabel.layer.affineTransform = CGAffineTransformIdentity;  // 不用 transform 拉字形（会糊）
+        gHourLabel.textColor = btColor;
+        gHourLabel.textAlignment = NSTextAlignmentCenter;
+
+        // 记录一次实际生效参数，便于诊断（仅在参数变化时写，避免刷屏）
+        static NSString *lastBTKey = nil;
+        NSString *curKey = [NSString stringWithFormat:@"%.1f|%.1f|%.1f|%.1f|%.3f|%.1f|%@",
+                            btHeight, btWidth, btWeight, btSize, btCenterX, btTopY,
+                            prefs[@"BTColorHex"] ?: @""];
+        if (![curKey isEqualToString:lastBTKey]) {
+            lastBTKey = curKey;
+            writeLog([NSString stringWithFormat:
+                @"[BT-STYLE] on=%d HGHT=%.0f wdth=%.0f wght=%.0f size=%.0f cx=%.3f topY=%.0f color=%@ font=%@",
+                btOn, btHeight, btWidth, btWeight, btSize, btCenterX, btTopY,
+                prefs[@"BTColorHex"] ?: @"FFFFFF",
+                vf ? [NSString stringWithFormat:@"%@ %.1f", vf.fontName, vf.pointSize] : @"SYSTEM-FALLBACK"]);
+        }
+    }
+
+    // —— 日期 / 星期 / 农历（同一设置组，共用总开关与英文开关） ——
+    if (!gDateWeekEnabled) {
+        // 子开关关闭：隐藏自定义日期 / 星期 / 农历标签，恢复原生日期星期；时间等其它功能不受影响
+        gDateLabel.hidden = YES;
+        gWeekLabel.hidden = YES;
+        gLunarLabel.hidden = YES;
+        restoreDateWeekNative();
+    } else {
+        gDateLabel.hidden = NO;
+        gWeekLabel.hidden = NO;
+
+        // 日期 / 星期双段：DateXY=“日期X,日期Y/星期X,星期Y”，DateSizeWeight/DateColorHex/DateFont
+        // 同理斜杠双值（前日期 / 后星期）；星期段留空 = 用默认（日期右缘 +20、同 Y）
+        NSArray<NSString *> *dwp = splitPair(prefs[@"DateXY"]);
+        parseXY(dwp[0], 220, 60, &gDateX, &gDateY);   // 默认 220,60（与面板一致）；日期 X 为文本右边缘，右对齐向左延伸
+        if (dwp[1].length) {
+            parseXY(dwp[1], gDateX + 20, gDateY, &gWeekX, &gWeekY);   // 星期段填写则用填写值
+        } else {
+            gWeekX = gDateX + 20; gWeekY = gDateY;                    // 留空 = 星期 X 比日期多 20、Y 相同
+        }
+        NSArray<NSString *> *dws = splitPair(prefs[@"DateSizeWeight"]);
+        parseSizeWeight(dws[0], 18, 4, 4, &gDateS, &gDateW);   // 默认 18,4（与面板一致）
+        parseSizeWeight(dws[1], 18, 4, 4, &gWeekS, &gWeekW);
+        NSArray<NSString *> *dwf = splitPair(prefs[@"DateFont"]);
+        gDateFont = fontForFileWeight(dwf[0].length ? dwf[0] : @"", gDateS, weightValue(gDateW));
+        gWeekFont = fontForFileWeight(dwf[1].length ? dwf[1] : @"", gWeekS, weightValue(gWeekW));
+        NSArray<NSString *> *dwc = splitPair(prefs[@"DateColorHex"]);
+        gDateColor = parseHexColor(dwc[0], prefs, @"Date");
+        gWeekColor = parseHexColor(dwc[1], prefs, @"Date");
+
+        // 农历（并入日期日历组，独立样式 key，与日期/星期同口径）：
+        // LunarEnabled 开关；LunarXY=X,Y（X 为右边缘，右对齐）；LunarSizeWeight=大小,粗细；
+        // LunarColorHex=色号,透明度；LunarFont=字体文件名（由面板“选择字体”写入）。
+        gLunarEnabled = (readInt(prefs, @"LunarEnabled", 0) == 1);
+        readXY(prefs, @"Lunar", gDateX, gDateY + 26, &gLunarX, &gLunarY);
+        readSizeWeight(prefs, @"Lunar", 16, 4, &gLunarS, &gLunarW);
+        gLunarFont = resolveLabelFont(prefs, @"Lunar", gLunarS, gLunarW);
+        gLunarColor = readHexColor(prefs, @"Lunar");
+
+        // 星期前缀（可自定义，默认“周”；英文时忽略前缀）
+        id wp = prefs[@"WeekPrefix"];
+        gWeekPrefix = ([wp isKindOfClass:[NSString class]] && [(NSString *)wp length]) ? wp : @"周";
+
+        layoutDateWeekViews(containerW);
+    }
+
+    // —— 自定义文本：BigTime 只做锁屏大时间，不渲染自定义文本，直接隐藏 ——
+    gCustomText = @"";
+    if (gCustomLabel) gCustomLabel.hidden = YES;
+
+    refreshTexts();
+    writeLog([NSString stringWithFormat:
+        @"[STYLE] BigTime 激活=%ld 日期星期=%d 锁头(x=%.0f,y=%.0f,scale=%.2f)",
+        (long)gTimeActive, gDateWeekEnabled, gLockX, gLockY, gLockScale]);
+}
+
+// ===================== 定时器（GCD，仅锁屏可见时运行，主线程队列） =====================
+static NSInteger gExtraTick = 0;
+static void startTimerIfNeeded(void) {
     if (gTimer || !gLockVisible) return;
     gTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    // 0.12s 高频：每 tick 只重放已缓存 widget / 锁头指针（轻量、不读盘、不全树遍历），
+    // 压住解锁失败状态切换时系统重置 frame 造成的一帧闪回；全树发现新实例与附加元素隐藏降频。
     dispatch_source_set_timer(gTimer,
-                              dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC),
-                              120 * NSEC_PER_MSEC, NSEC_PER_SEC / 10);
+                             dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC),
+                             120 * NSEC_PER_MSEC, NSEC_PER_SEC / 10);
     dispatch_source_set_event_handler(gTimer, ^{
         if (!gLockVisible) return;
-        gTick++;
-        // 每 tick 轻量重挂/置顶，防止系统布局把容器挤掉
-        BTRelinkIfNeeded();
-        if (gContainer && !gContainer.hidden) {
-            [gContainer.superview bringSubviewToFront:gContainer];
-        }
-        // 每 ~0.5s 隐藏一次原生时间（系统可能在分钟跳动/布局时恢复显示）
-        if (gTick % 4 == 0) BTHideNativeTime();
-        NSInteger minute = [[NSCalendar currentCalendar] component:NSCalendarUnitMinute fromDate:[NSDate date]];
+        refreshTexts();
+        NSCalendar *cal = [NSCalendar currentCalendar];
+        NSInteger minute = [cal component:NSCalendarUnitMinute fromDate:[NSDate date]];
         if (minute != gLastMinute) {
             gLastMinute = minute;
-            BTRefreshText();
-            BTHideNativeTime();
+            refreshTexts();
+            dumpAndHideNative();
+        }
+        // 高频：仅重放缓存指针，把 widget / 锁头位置即时钉回
+        replayCachedTracks();
+        gExtraTick++;
+        if (gExtraTick % 4 == 0) {
+            // 每 ~0.5s 全树发现新实例并补套偏移
+            sweepWidgetViews();
+        }
+        if (gExtraTick % 4 == 0) {
+            // 约每秒兜底隐藏解锁提示 / 电量文字 / 充电大图标（插电时动态出现）
+            // （v1.0.0-36：由 %8 提到 %4，缩短充电图标出现后到被覆盖的窗口期）
+            hideLockScreenExtras();
+        }
+        // 诊断：每 5 秒记录一次锚点父链 transform，上滑/解锁动画时观察 tx/ty 是否变化
+        if (gAnchorView && (++gAnchorTick % 40 == 0)) {
+            writeLog([NSString stringWithFormat:@"[ANCHOR-TICK] chain=%@", describeViewChain(gAnchorView)]);
         }
     });
     dispatch_resume(gTimer);
 }
 
-static void BTStopTimer(void) {
+static void stopTimer(void) {
     if (gTimer) {
         dispatch_source_cancel(gTimer);
         gTimer = nil;
     }
 }
 
-#pragma mark - 锁屏状态
-
-static void BTLockDidAppear(NSString *source) {
+// ===================== 锁屏状态 =====================
+static void lockScreenDidAppear(NSString *source) {
     BOOL wasHidden = !gLockVisible;
     gLockVisible = YES;
-    BTLogAlways(@"[BT] APPEAR source=%@%@", source, wasHidden ? @" (was hidden)" : @"");
+    writeLog([NSString stringWithFormat:@"[APPEAR] source=%@%s", source, wasHidden ? " (was hidden)" : ""]);
     dispatch_async(dispatch_get_main_queue(), ^{
-        BTApplyStyles();
-        BTRefreshText();
-        BTHideNativeTime();
-        BTStartTimer();
+        // 点亮 / 抬起锁屏重新出现：刷新样式并隐藏原生附加元素
+        applyStyles();
+        dumpAndHideNative();
+        hideLockScreenExtras();
+        refreshTexts();
+        startTimerIfNeeded();
     });
 }
 
-static void BTLockDidDisappear(NSString *source) {
+static void lockScreenDidDisappear(NSString *source) {
     gLockVisible = NO;
-    BTLogAlways(@"[BT] DISAPPEAR source=%@", source);
+    writeLog([NSString stringWithFormat:@"[DISAPPEAR] source=%@", source]);
     dispatch_async(dispatch_get_main_queue(), ^{
-        BTStopTimer();
-        if (gContainer) gContainer.hidden = YES;
+        stopTimer();
+        gContainer.hidden = YES;
     });
 }
 
-#pragma mark - 偏好变更
-
-static void BTPrefsChanged(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                            const void *object, CFDictionaryRef userInfo) {
-    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
-    BTLogAlways(@"[BT] 偏好变更，实时刷新");
+// ===================== 偏好变更（Darwin 通知，主线程实时生效） =====================
+static void prefsChanged(CFNotificationCenterRef center, void *observer, CFStringRef name,
+                         const void *object, CFDictionaryRef userInfo) {
+    writeLog(@"[NOTIFY] 设置变更，实时刷新");
     dispatch_async(dispatch_get_main_queue(), ^{
-        [[BTConfig shared] reload];
-        if ([BTConfig enabled]) {
-            BTApplyStyles();
-            BTRefreshText();
-            BTHideNativeTime();
+        if (prefEnabled()) {
+            registerCustomFonts();
+            readWidgetOffsets();
+            applyStyles();
+            dumpAndHideNative();
+            hideLockScreenExtras();
+            sweepWidgetViews();
         } else {
-            if (gContainer) gContainer.hidden = YES;
-            BTRestoreNativeTime();
+            // 总开关关闭：恢复系统原生时间/日期/小组件/锁头/附加元素
+            restoreNativeTime();
+            restoreDateWeekNative();
+            restoreAllWidgetFrames();
+            restoreLockScreenExtras();
         }
     });
 }
 
-#pragma mark - 单例锁
+// ===================== hook：原生时间/日期内部子视图隐藏 =====================
+// 真机日志（v1.0.0-6）确认 iOS17 真实内部容器。只隐藏这两个子视图；
+// 不要对 SBFLockScreenDateView 等整层大容器强制 hidden——挂载点在其子树内，
+// 父视图 hidden=YES 会连带整棵子树（含自定义容器）不渲染，导致标签完全不显示。
 
-// 返回本 dylib 实际被 dyld 加载的路径（用于真机确认注入的是哪个目录的副本）
-static NSString *BTSelfImagePath(void) {
-    Dl_info info;
-    memset(&info, 0, sizeof(info));
-    // 传入本函数自身地址，dladdr 会定位到包含它的镜像
-    if (dladdr((void *)&BTSelfImagePath, &info) && info.dli_fname) {
-        return [NSString stringWithUTF8String:info.dli_fname];
+%hook CSProminentTimeView
+static BOOL gTimeRestoring = NO;
+- (void)setHidden:(BOOL)hidden {
+    // 时间1 开启时才强制隐藏原生时间视图；时间1 关闭 / 总开关关闭：
+    // 先主动把容器恢复显示（此前可能被本插件强设 hidden=YES 后系统状态不同步），再放行系统控制
+    if (prefEnabled() && gTimeActive != 0) {
+        hidden = YES;
+        %orig;
+    } else {
+        if (!gTimeRestoring) {
+            gTimeRestoring = YES;
+            if ([(UIView *)self isHidden]) [(UIView *)self setHidden:NO];
+            gTimeRestoring = NO;
+        }
+        %orig;
     }
-    return @"(unknown)";
 }
+- (void)layoutSubviews {
+    %orig;
+    if (prefEnabled() && gTimeActive != 0) {
+        [(UIView *)self setHidden:YES];
+    } else if (prefEnabled() && !gTimeRestoring) {
+        if ([(UIView *)self isHidden]) { gTimeRestoring = YES; [(UIView *)self setHidden:NO]; gTimeRestoring = NO; }
+    }
+}
+%end
 
-static int BTAcquireSingletonLock(void) {
+%hook CSProminentSubtitleDateView
+static BOOL gDateRestoring = NO;
+- (void)setHidden:(BOOL)hidden {
+    // 日期星期总开关开启时才强制隐藏日期容器；关闭 / 总开关关闭：先恢复容器再放行
+    if (prefEnabled() && gDateWeekEnabled) {
+        hidden = YES;
+        %orig;
+    } else {
+        if (!gDateRestoring) {
+            gDateRestoring = YES;
+            if ([(UIView *)self isHidden]) [(UIView *)self setHidden:NO];
+            gDateRestoring = NO;
+        }
+        %orig;
+    }
+}
+- (void)layoutSubviews {
+    %orig;
+    if (prefEnabled() && gDateWeekEnabled) {
+        [(UIView *)self setHidden:YES];
+    } else if (prefEnabled() && !gDateRestoring) {
+        if ([(UIView *)self isHidden]) { gDateRestoring = YES; [(UIView *)self setHidden:NO]; gDateRestoring = NO; }
+    }
+}
+%end
+
+// ===================== hook：原生解锁提示词专用容器（BigTime(9).log 实证两条父链） =====================
+// CSTeachableMomentsContainerView：教学提示容器（“向上轻扫以解锁/打开”），frame 0,0 时会被
+//   坐标判定误排除，系统重设文本 / 重排后标签会再次显示；在容器自身布局回调内持续强制隐藏。
+// CSProminentTextElementView：顶部主提示容器（旧父链 _UIAnimatingLabel），同口径持续隐藏。
+// 只隐藏这两个提示专用容器，不碰通知列表、计数指示器与自定义标签。
+%hook CSTeachableMomentsContainerView
+- (void)setHidden:(BOOL)hidden {
+    // 先把参数存入局部变量再 %orig，兼容各版本 logos 对 %orig(字面量) 的解析
+    if (prefEnabled()) { hidden = YES; }
+    %orig;
+}
+- (void)willMoveToWindow:(UIWindow *)newWindow {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+- (void)willMoveToSuperview:(UIView *)newSuperview {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+- (void)didMoveToWindow {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+- (void)layoutSubviews {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+- (void)didAddSubview:(UIView *)subview {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+%end
+
+// CSProminentTextElementView：iOS17 真机日志实证（BigTime(4).log）该容器只承载
+// “向上轻扫以解锁”提示词与“目前电量xx%”充电文字（_UIAnimatingLabel 直接挂在它下面），
+// 不含时间（CSProminentTimeView）也不含日期星期（CSProminentSubtitleDateView）。
+// 因此恢复 v48 的容器级无条件隐藏：若按文本条件放行，首帧容器 text 尚未挂载时
+// 会显示 0.1s 再被轮询隐藏（v61 闪显根因）；日期星期的恢复由 CSProminentSubtitleDateView
+// hook（gDateWeekEnabled 条件）独立负责，不受此处影响。
+%hook CSProminentTextElementView
+- (void)setHidden:(BOOL)hidden {
+    if (prefEnabled()) { hidden = YES; }
+    %orig;
+}
+- (void)willMoveToWindow:(UIWindow *)newWindow {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+- (void)willMoveToSuperview:(UIView *)newSuperview {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+- (void)didMoveToWindow {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+- (void)layoutSubviews {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+- (void)didAddSubview:(UIView *)subview {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+%end
+
+// ===================== hook：充电大图标（参考 lynxtwo CSBatteryChargingView 隐藏电池视图） =====================
+// 插电/充电时锁屏中部出现的充电电池大图标：视图级全回调强制隐藏（与提示词容器同模式），
+// 电量文字另由 hideLockScreenExtras 的 matchesBatteryPercentText 兜底隐藏。
+%hook CSBatteryChargingView
+- (void)setHidden:(BOOL)hidden {
+    if (prefEnabled()) { hidden = YES; }
+    %orig;
+}
+- (void)willMoveToWindow:(UIWindow *)newWindow {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+- (void)didMoveToWindow {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+- (void)layoutSubviews {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+- (void)didAddSubview:(UIView *)subview {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+%end
+
+%hook CSBatteryChargingRingView
+- (void)setHidden:(BOOL)hidden {
+    if (prefEnabled()) { hidden = YES; }
+    %orig;
+}
+- (void)layoutSubviews {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+- (void)didMoveToWindow {
+    %orig;
+    if (prefEnabled()) [(UIView *)self setHidden:YES];
+}
+%end
+
+// ===================== hook：系统原生锁屏小组件承载视图 =====================
+// 参考插件实证：锁屏 widget/封面卡片承载于 CSProminentEmptyElementView；
+// 先 %orig 让系统完成原始布局，再基于系统原始 frame 叠加当前垂直偏移。
+// 本插件自定义的时间/日期/星期/文本标签不在此视图内，保持不动。
+%hook CSProminentEmptyElementView
+// 防闪回核心（参考 AXS Widget）：系统/动画会把 widget 自身 frame 的 y 复位到“无偏移基准”，
+// 若我们不做处理，那一帧会先按原生位置渲染、下一轮布局/定时器再拉回修改位置，肉眼可见闪一下。
+// 这里在 setFrame: 入口拦截：当系统把 y 设回基准 y 而我们要求偏移时，立即改为 基准 y + offset
+// 再交给原实现；只改 y、不碰 x/w/h（X 与宽高始终跟随系统布局），带重入标志防递归。
+- (void)setFrame:(CGRect)frame {
+    if (ltApplyingWidgetFrame || !prefEnabled() || gWidgetOffset == 0) {
+        %orig;
+        return;
+    }
+    NSValue *cached = objc_getAssociatedObject(self, kWidgetOriginalFrameKey);
+    if ([cached isKindOfClass:[NSValue class]]) {
+        CGRect orig = cached.CGRectValue;
+        if (orig.size.width >= 1 && orig.size.height >= 1 &&
+            fabs(frame.origin.y - orig.origin.y) < 0.5) {
+            CGRect nf = frame;
+            nf.origin.y = orig.origin.y + gWidgetOffset;
+            ltApplyingWidgetFrame = YES;
+            %orig;
+            ltApplyingWidgetFrame = NO;
+            return;
+        }
+    }
+    %orig;
+}
+- (void)willMoveToWindow:(UIWindow *)newWindow {
+    %orig;
+    if (!prefEnabled()) return;
+    applyWidgetOffset((UIView *)self);
+}
+- (void)willMoveToSuperview:(UIView *)newSuperview {
+    %orig;
+    if (!prefEnabled()) return;
+    applyWidgetOffset((UIView *)self);
+}
+- (void)layoutSubviews {
+    %orig;
+    if (!prefEnabled()) return;
+    applyWidgetOffset((UIView *)self);
+}
+// 视图挂载到窗口（亮屏/重建新实例）时立即套用偏移，避免先按系统原位渲染一帧再被 sweep 拉回
+- (void)didMoveToWindow {
+    %orig;
+    if (!prefEnabled()) return;
+    applyWidgetOffset((UIView *)self);
+}
+- (void)didAddSubview:(UIView *)subview {
+    %orig;
+    if (!prefEnabled()) return;
+    applyWidgetOffset((UIView *)self);
+}
+%end
+
+// ===================== hook：原生锁头 SBUIProudLockIconView（BigTime(5).log 实证） =====================
+// 该视图自身就是锁头宽条容器（内部图形自绘、无子视图），系统每次 layoutSubviews 会按原始约束
+// 重置 center/transform；在其自身布局回调内立即重放位置与缩放，避免解锁动画期间闪回原位。
+// 高频布局回调内不重读磁盘偏好（参数已由 applyStyles / prefsChanged / 定时器刷新到全局）。
+%hook SBUIProudLockIconView
+- (void)layoutSubviews {
+    %orig;
+    if (!prefEnabled()) return;
+    applyLockGlyph((UIView *)self);
+}
+- (void)didMoveToWindow {
+    %orig;
+    if (!prefEnabled()) return;
+    applyLockGlyph((UIView *)self);
+}
+%end
+
+// ===================== hook：锁屏解锁状态（修复大 X/Y 偏移解锁飞走） =====================
+// iOS17 SpringBoard 私有类 SBLockScreenManager 的 setLocked: 在解锁/锁定瞬间调用。
+// 解锁（locked=NO）：系统随后播放锁头飞散动画。进入约 1.2s 锁定期并把锁头还原到系统原位
+// （期间 layout/sweep 不再套用位置），让飞散动画从原位开始。重新锁定（locked=YES）立即解除锁定期。
+// （v52 恢复 v48：已移除 SBUIProudLockIconView setAlpha: 兜底通道，锁头位置恢复 center 移动）
+%hook SBLockScreenManager
+- (void)setLocked:(BOOL)locked {
+    %orig;
+    if (!locked) {
+        gLockUnlockAnimLockout = YES;
+        for (UIView *v in gTrackedLocks) restoreLockGlyph(v);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            gLockUnlockAnimLockout = NO;
+        });
+    } else {
+        gLockUnlockAnimLockout = NO;
+    }
+}
+%end
+
+// ===================== hook：锁屏真实层级容器布局回调 =====================
+// 旧四个控制器类在 iOS17 未触发（日志 APPEAR 全是启动兜底）；改用真实视图自身 layoutSubviews
+// 作为高频重放时机。回调内只重放已缓存指针（轻量），全树新实例发现交给 0.25s 定时器 sweep，
+// 避免每帧遍历整棵窗口树造成掉帧。
+%hook CSCoverSheetView
+- (void)layoutSubviews {
+    %orig;
+    if (prefEnabled()) replayCachedTracks();
+}
+%end
+
+%hook SBCoverSheetPositionView
+- (void)layoutSubviews {
+    %orig;
+    if (prefEnabled()) replayCachedTracks();
+}
+%end
+
+%hook CSCoverSheetViewBase
+- (void)layoutSubviews {
+    %orig;
+    if (prefEnabled()) replayCachedTracks();
+}
+%end
+
+// ===================== hook：锁屏控制器布局回调 =====================
+// 系统每次布局（亮屏、解锁失败状态切换、通知出现/消失）前后都即时重放已移动视图的位置，
+// 避免系统重排把 widget / 锁头先复位到原生位置再被定时器拉回而闪一下。
+%hook SBDashBoardViewController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    lockScreenDidAppear(@"hook:SBDashBoardViewController.viewDidAppear");
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    %orig;
+    lockScreenDidDisappear(@"hook:SBDashBoardViewController.viewDidDisappear");
+}
+- (void)viewWillLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
+%end
+
+%hook SBFLockScreenController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    lockScreenDidAppear(@"hook:SBFLockScreenController.viewDidAppear");
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    %orig;
+    lockScreenDidDisappear(@"hook:SBFLockScreenController.viewDidDisappear");
+}
+- (void)viewWillLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
+%end
+
+// 参考插件实证的锁屏组合列表 / 通知结构列表控制器，借用其布局回调时机扩大重放覆盖面
+// （只触发全局重放，不移动通知列表与计数指示器）
+%hook CSCombinedListViewController
+- (void)viewWillLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
+%end
+
+%hook NCNotificationStructuredListViewController
+- (void)viewWillLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if (prefEnabled()) reapplyTrackedWidgets();
+}
+%end
+
+// 拖动通知时通知列表自身布局重排（真机日志父链实证 NCNotificationListView 存在）；
+// 仅轻量重放已缓存 widget / 锁头指针，不在此移动通知列表与计数指示器。
+%hook NCNotificationListView
+- (void)layoutSubviews {
+    %orig;
+    if (prefEnabled()) replayCachedTracks();
+}
+- (void)didMoveToWindow {
+    %orig;
+    if (prefEnabled()) replayCachedTracks();
+}
+%end
+
+// ===================== 加载入口 =====================
+// ===================== 进程级单例锁（双目录防重复注入） =====================
+// deb 实体放 /var/jb/Library/MobileSubstrate/DynamicLibraries（dpkg 登记），
+// postinst 再复制一份到 NathanLR/ElleKit 实际扫描的 /var/jb/usr/lib/TweakInject。
+// 若注入器两个目录都扫描，同一 dylib 会在 SpringBoard 被加载两次，产生两套标签/重复 hook。
+// 用 flock 排他锁保证只有第一个实例装配：
+//   >=0 已持锁（fd 故意不 close，进程存活期间一直持有，退出时内核自动释放）；
+//   -1  锁机制不可用（fail-open，绝不因此阻止加载）；
+//   -2  已有另一镜像实例持锁（本实例为重复加载，应直接退出）。
+static int ltAcquireSingletonLock(void) {
     const char *lockPath = "/var/mobile/Library/BigTime.singleton.lock";
     int fd = open(lockPath, O_CREAT | O_RDWR, 0666);
     if (fd < 0) return -1;
@@ -479,102 +2203,39 @@ static int BTAcquireSingletonLock(void) {
     return -1;
 }
 
-#pragma mark - Hook：隐藏原生大时钟容器（与 LockTime 同模式，防闪回）
-
-%hook CSProminentTimeView
-- (void)setHidden:(BOOL)hidden {
-    if ([BTConfig enabled]) {
-        %orig(YES);
-    } else {
-        if (!gTimeRestoring) {
-            gTimeRestoring = YES;
-            if ([(UIView *)self isHidden]) [(UIView *)self setHidden:NO];
-            gTimeRestoring = NO;
-        }
-        %orig(hidden);
-    }
-}
-- (void)layoutSubviews {
-    %orig;
-    if ([BTConfig enabled]) {
-        [(UIView *)self setHidden:YES];
-    } else if (!gTimeRestoring) {
-        if ([(UIView *)self isHidden]) {
-            gTimeRestoring = YES;
-            [(UIView *)self setHidden:NO];
-            gTimeRestoring = NO;
-        }
-    }
-}
-%end
-
-// 锁屏控制器 appear/disappear（比通知更可靠，对齐 LockTime）
-%hook SBDashBoardViewController
-- (void)viewDidAppear:(BOOL)animated {
-    %orig(animated);
-    BTLockDidAppear(@"hook:SBDashBoardViewController.viewDidAppear");
-}
-- (void)viewDidDisappear:(BOOL)animated {
-    %orig(animated);
-    BTLockDidDisappear(@"hook:SBDashBoardViewController.viewDidDisappear");
-}
-%end
-
-%hook SBFLockScreenController
-- (void)viewDidAppear:(BOOL)animated {
-    %orig(animated);
-    BTLockDidAppear(@"hook:SBFLockScreenController.viewDidAppear");
-}
-- (void)viewDidDisappear:(BOOL)animated {
-    %orig(animated);
-    BTLockDidDisappear(@"hook:SBFLockScreenController.viewDidDisappear");
-}
-%end
-
-#pragma mark - 入口
-
 %ctor {
-    // 0) 独立铁证：不依赖任何自定义日志函数，直接用 Foundation 写一个 ctor 标记文件。
-    //    只要 dylib 被 dyld 加载并执行 ctor，这个文件就一定会出现（除非沙盒完全禁止写 /var/mobile）。
-    @autoreleasepool {
-        @try {
-            NSString *proc = [[NSProcessInfo processInfo] processName] ?: @"?";
-            // 用 dladdr 取本 dylib 实际加载路径，确认注入器加载的是哪个目录的文件
-            NSString *selfPath = BTSelfImagePath();
-            NSString *mark = [NSString stringWithFormat:
-                @"BigTime ctor fired\n"
-                @"time=%@\nproc=%@ pid=%d\nselfPath=%@\n",
-                [NSDate date], proc, getpid(), selfPath];
-            // 追加写（多次注入/多次注销都保留）
-            NSData *d = [mark dataUsingEncoding:NSUTF8StringEncoding];
-            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:@"/var/mobile/BigTime.ctor"];
-            if (fh) { [fh seekToEndOfFile]; [fh writeData:d]; [fh closeFile]; }
-            else { [d writeToFile:@"/var/mobile/BigTime.ctor" atomically:YES]; }
-            chmod("/var/mobile/BigTime.ctor", 0666);
-        } @catch (__unused NSException *e) {}
-    }
+    // 注入铁证：ctor 一进来就用 Foundation 独立写标记文件（不依赖日志句柄/单例锁）。
+    // 面板“查看诊断日志”读它判断 dylib 是否真的被 SpringBoard 加载。
+    @try {
+        NSString *ctorPath = @"/var/mobile/BigTime.ctor";
+        NSString *selfPath = @"(unknown)";
+        Dl_info info;
+        // 取本 dylib 内一个静态函数的地址，dladdr 即可返回该镜像的实际加载路径
+        // （不能用 &ctor：%ctor 是 Logos 关键字，源码层无此 C 符号）。
+        if (dladdr((void *)&BTFindBuiltinFont, &info) && info.dli_fname) {
+            selfPath = [NSString stringWithUTF8String:info.dli_fname];
+        }
+        NSString *mark = [NSString stringWithFormat:
+            @"time=%@\nproc=%@\npid=%d\nselfPath=%@\n",
+            [NSDate date], [[NSProcessInfo processInfo] processName], getpid(), selfPath];
+        [mark writeToFile:ctorPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chmod("/var/mobile/BigTime.ctor", 0666);
+    } @catch (__unused NSException *e) {}
 
-    // 1) 最先初始化日志并写“进程已加载”铁证（在抢锁之前，确保只要 dylib 被注入就有记录）
-    BTLogInit();
-    NSString *procName = [[NSProcessInfo processInfo] processName] ?: @"?";
-    BTLogAlways(@"[CTOR] BigTime dylib 已注入进程: %@ (pid=%d)", procName, getpid());
-
-    // 2) 单例锁（双目录重复注入时只保留一个实例）
-    int lockState = BTAcquireSingletonLock();
-    if (lockState == -2) {
-        BTLogAlways(@"[CTOR] 另一镜像实例已持锁，本实例退出（重复注入，正常）");
+    int ltLockState = ltAcquireSingletonLock();
+    if (ltLockState == -2) {
+        // 双目录重复加载：不写启动头、不装配，避免双标签/重复 hook。
         return;
     }
-    BTLogAlways(@"[CTOR] 单例锁状态=%d（>=0 表示本实例装配）", lockState);
-    BTLogAlways(@"===== BigTime loaded (com.xiaoyu.bigtime) =====");
-
+    writeLog(@"BigTime 已加载（iOS17 nathanlr rootless）");
     @autoreleasepool {
-        [BTConfig startObserving];
+        dispatch_async(dispatch_get_main_queue(), ^{ registerCustomFonts(); });
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                        NULL, &BTPrefsChanged,
-                                        (__bridge CFStringRef)BTPreferencesChangedNotification,
-                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+                                         NULL, &prefsChanged,
+                                         (__bridge CFStringRef)kPrefsChangedNotification,
+                                         NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 
+        // 候选锁屏通知（真机诊断后按实际可用名称裁剪）
         NSArray *appearNames = @[
             @"SBLockScreenViewDidAppearNotification",
             @"SBDashBoardViewPresentedNotification",
@@ -587,27 +2248,20 @@ static int BTAcquireSingletonLock(void) {
             @"SBFLockScreenDismissedNotification",
             @"SBLockScreenDidDisappearNotification"
         ];
-        for (NSString *n in appearNames) {
+        for (NSString *n in appearNames)
             [[NSNotificationCenter defaultCenter] addObserverForName:n object:nil
-                                                            queue:[NSOperationQueue mainQueue]
-                                                       usingBlock:^(NSNotification *note) {
-                BTLockDidAppear([NSString stringWithFormat:@"notify:%@", n]);
-            }];
-        }
-        for (NSString *n in disappearNames) {
+                                                                queue:[NSOperationQueue mainQueue]
+                                                           usingBlock:^(NSNotification *note) { lockScreenDidAppear([NSString stringWithFormat:@"notify:%@", n]); }];
+        for (NSString *n in disappearNames)
             [[NSNotificationCenter defaultCenter] addObserverForName:n object:nil
-                                                            queue:[NSOperationQueue mainQueue]
-                                                       usingBlock:^(NSNotification *note) {
-                BTLockDidDisappear([NSString stringWithFormat:@"notify:%@", n]);
-            }];
-        }
+                                                                queue:[NSOperationQueue mainQueue]
+                                                           usingBlock:^(NSNotification *note) { lockScreenDidDisappear([NSString stringWithFormat:@"notify:%@", n]); }];
 
+        // 启动兜底：SpringBoard 视图树就绪后多次尝试挂载
         for (NSNumber *d in @[@1.0, @2.5, @5.0, @9.0]) {
             NSString *src = [NSString stringWithFormat:@"boot-%.1fs", d.doubleValue];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                BTLockDidAppear(src);
-            });
+                           dispatch_get_main_queue(), ^{ lockScreenDidAppear(src); });
         }
     }
 }

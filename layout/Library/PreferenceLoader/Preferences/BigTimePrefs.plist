@@ -4,16 +4,11 @@
 <dict>
 	<key>entry</key>
 	<dict>
-		<key>bundle</key>
-		<string>BigTimePrefs</string>
-		<key>cell</key>
-		<string>PSLinkCell</string>
-		<key>detail</key>
-		<string>BigTimePrefsRootListController</string>
-		<key>isController</key>
-		<true/>
-		<key>label</key>
-		<string>锁屏大时间</string>
+		<key>bundle</key><string>BigTimePrefs</string>
+		<key>cell</key><string>PSLinkCell</string>
+		<key>detail</key><string>BigTimePrefsRootListController</string>
+		<key>isController</key><true/>
+		<key>label</key><string>锁屏时间</string>
 	</dict>
 </dict>
 </plist>

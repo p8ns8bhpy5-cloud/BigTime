@@ -1,26 +1,100 @@
 #!/bin/sh
-# BigTime postinst（v13 极简版）
-# 关键教训：真机 v11 安装时出现“postinst 运行阶段 DynamicLibraries/BigTime.dylib 不存在”，
-# 且参考插件 com.axs.bigtime 无 postinst、仅靠 dpkg 解压到 DynamicLibraries 即稳定注入。
-# 因此本脚本【绝不】删除/移动/复制 dylib 与 filter，避免任何时机问题导致文件丢失。
-# 只做一件事：建好字体库目录并放开权限（目录不存在时才建，失败不阻塞）。
+# BigTime（锁屏时间自定义）安装后脚本
+# 本插件只注入 SpringBoard（时间/日期/星期/农历标签 + 锁屏视图 hook），不涉及守护进程。
+# 故意不 killall SpringBoard：Sileo 安装完成后会提示“注销/Respring”，由用户手动注销一次
+# 即可加载新 dylib，避免安装中途强杀桌面导致收尾异常。任何一步失败都不阻塞安装（最后 exit 0）。
+#
+# 安装布局（与同机 iPhone13/iOS17/NathanLR+ElleKit 验证过的普通 SB tweak 一致）：
+#   deb 实体只放在传统目录
+#     /var/jb/Library/MobileSubstrate/DynamicLibraries/
+#   本脚本在安装后把同一份 dylib+filter 复制到 NathanLR/ElleKit 真机实际扫描的
+#     /var/jb/usr/lib/TweakInject/
+#   为什么 TweakInject 不直接打进 deb：曾在 data.tar 硬编码 TweakInject 深层文件却漏了
+#   多层父目录条目，真机 dpkg 解压报 “unable to create .../TweakInject/xxx.dylib.dpkg-new:
+#   No such file or directory”，导致包停在 unpacked、dpkg 不登记、设置入口消失。
+#   运行时复制不经过 dpkg 文件清单，可安全处理目录不存在 / 两目录为符号链接等情况。
+#   dylib 内 flock 单例锁保证两个目录都被扫描时只装配一个实例。
+# 历史教训：任何版本都不要 rm 掉 TweakInject 下的 BigTime 文件。
 
-FONT_DIR="/var/mobile/BigTime/Fonts"
-mkdir -p "$FONT_DIR" 2>/dev/null || true
-chown -R mobile:mobile /var/mobile/BigTime 2>/dev/null || \
-    chown 501:501 /var/mobile/BigTime 2>/dev/null || true
-chmod 777 /var/mobile/BigTime /var/mobile/BigTime/Fonts 2>/dev/null || true
+# 定位越狱根目录（rootless 通常为 /var/jb；兼容个别环境直接挂根）。
+JBROOT=""
+for c in /var/jb ""; do
+    if [ -d "$c/Library/MobileSubstrate/DynamicLibraries" ] || [ -d "$c/usr/lib/TweakInject" ]; then
+        JBROOT="$c"
+        break
+    fi
+done
 
-# 内置字体复制到字体库（仅当源文件确实存在；失败静默，不影响注入）
-SRC_FONT="/var/jb/Library/MobileSubstrate/DynamicLibraries/axs66.otf"
-if [ -f "$SRC_FONT" ]; then
-    cp -f "$SRC_FONT" "$FONT_DIR/axs66.otf" 2>/dev/null || true
-    chmod 666 "$FONT_DIR/axs66.otf" 2>/dev/null || true
+if [ -n "$JBROOT" ]; then
+    DL="$JBROOT/Library/MobileSubstrate/DynamicLibraries"
+    TI="$JBROOT/usr/lib/TweakInject"
+
+    # 1) 传统目录权限归一（deb 实体文件所在）。
+    chmod 0755 "$DL/BigTime.dylib" 2>/dev/null || true
+    chmod 0644 "$DL/BigTime.plist" 2>/dev/null || true
+
+    # 2) 复制到 TweakInject（NathanLR/ElleKit 实际扫描目录）。
+    #    - 目录不存在则创建；
+    #    - 若 TweakInject 本身是指向 DynamicLibraries 的符号链接，cp 会报 same file，
+    #      用 || true 忽略（此时本就是同一份文件，无需复制）；
+    #    - 复制失败也不阻塞安装，DynamicLibraries 那份仍在。
+    #    - 内置 axs66.otf 与 dylib 同目录一起复制，BTFindBuiltinFont 会从 dylib 同目录找到它。
+    if [ -d "$DL" ]; then
+        mkdir -p "$TI" 2>/dev/null || true
+        if [ -d "$TI" ]; then
+            for f in "$DL/BigTime.dylib" "$DL/BigTime.plist" "$DL/axs66.otf"; do
+                [ -f "$f" ] || continue
+                cp -f "$f" "$TI/" 2>/dev/null || true
+                case "$(basename "$f")" in
+                    BigTime.dylib) chmod 0755 "$TI/BigTime.dylib" 2>/dev/null || true ;;
+                    *.plist)       chmod 0644 "$TI/BigTime.plist" 2>/dev/null || true ;;
+                    *.otf)         chmod 0644 "$TI/axs66.otf" 2>/dev/null || true ;;
+                esac
+            done
+        fi
+    fi
 fi
 
-# 面板 bundle 权限兜底（不碰 dylib）
-chmod 755 /var/jb/Library/PreferenceBundles/BigTimePrefs.bundle 2>/dev/null || true
-find /var/jb/Library/PreferenceBundles/BigTimePrefs.bundle -type f -exec chmod 644 {} \; 2>/dev/null || true
-chmod 644 /var/jb/Library/PreferenceLoader/Preferences/BigTimePrefs.plist 2>/dev/null || true
+# 3) 自定义字体库目录：SpringBoard tweak 与设置面板（均以 mobile 运行）共用。
+#    提前建好并放开权限，用户装完即可用 Filza 直接放入 ttf/otf/ttc，无需先打开一次设置。
+FONT_DIR="/var/mobile/BigTime/Fonts"
+mkdir -p "$FONT_DIR" 2>/dev/null || true
+chown mobile:mobile /var/mobile/BigTime "$FONT_DIR" 2>/dev/null || \
+    chown 501:501 /var/mobile/BigTime "$FONT_DIR" 2>/dev/null || true
+chmod 0777 /var/mobile/BigTime "$FONT_DIR" 2>/dev/null || true
+
+# 3.1) 把内置 axs66.otf 复制到字体库（面板“选择字体”枚举 + 运行时注册都能看到）。
+#      源可能在 $DL（/var/jb/...）或根 /Library/...，逐个候选探测，失败不阻塞。
+for src in "$JBROOT/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
+           "/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
+           "$JBROOT/usr/lib/TweakInject/axs66.otf"; do
+    if [ -f "$src" ]; then
+        cp -f "$src" "$FONT_DIR/axs66.otf" 2>/dev/null || true
+        chmod 0666 "$FONT_DIR/axs66.otf" 2>/dev/null || true
+        break
+    fi
+done
+
+# 4) 写安装日志（面板诊断“②安装日志”读取），记录关键路径与复制结果，便于零注入排查。
+{
+    echo "===== BigTime postinst $(date) ====="
+    echo "JBROOT=[$JBROOT]"
+    echo "DL=$JBROOT/Library/MobileSubstrate/DynamicLibraries"
+    echo "TI=$JBROOT/usr/lib/TweakInject"
+    for p in "$JBROOT/Library/MobileSubstrate/DynamicLibraries/BigTime.dylib" \
+             "$JBROOT/Library/MobileSubstrate/DynamicLibraries/BigTime.plist" \
+             "$JBROOT/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
+             "$JBROOT/usr/lib/TweakInject/BigTime.dylib" \
+             "$JBROOT/usr/lib/TweakInject/BigTime.plist" \
+             "$JBROOT/usr/lib/TweakInject/axs66.otf" \
+             "$FONT_DIR/axs66.otf"; do
+        if [ -e "$p" ]; then
+            echo "OK   $p ($(stat -f%z "$p" 2>/dev/null || stat -c%s "$p" 2>/dev/null) bytes)"
+        else
+            echo "MISS $p"
+        fi
+    done
+} >> /var/mobile/BigTime.install.log 2>/dev/null || true
+chmod 0666 /var/mobile/BigTime.install.log 2>/dev/null || true
 
 exit 0

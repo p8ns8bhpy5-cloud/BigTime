@@ -1,7 +1,7 @@
+# Theos 构建产物
 .theos/
 packages/
 *.deb
-*.o
 *.dylib
-*.bundle/
-.DS_Store
+*.symbols
+obj/
