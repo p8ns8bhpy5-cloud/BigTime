@@ -4,92 +4,98 @@
 <dict>
 	<key>items</key>
 	<array>
-		<!-- 顶部说明 -->
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>label</key><string>刘海大字时钟</string>
-			<key>footerText</key><string>用 axs66 可变字体让锁屏时间拉长、调粗细；通知上滑时字体平滑回缩。无玻璃/模糊效果。改完即时生效，无需注销。</string>
+			<key>label</key><string>锁屏大时间拉长（仿 iOS26）</string>
+			<key>footerText</key><string>用 axs66 可变字体把锁屏大时间拉长、调宽窄和粗细。改完即时生效，无需注销。不做玻璃/模糊效果。</string>
 		</dict>
 
-		<!-- 总开关 -->
 		<dict>
 			<key>cell</key><string>PSSwitchCell</string>
 			<key>default</key><true/>
 			<key>key</key><string>Enabled</string>
-			<key>label</key><string>启用大字时钟</string>
+			<key>label</key><string>启用大时间拉长</string>
 			<key>defaults</key><string>com.xiaoyu.bigtime</string>
 		</dict>
 
-		<!-- 字体分组 -->
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>label</key><string>字体形态</string>
-			<key>footerText</key><string>拉长对应字体高度轴（100=默认，越大越修长）；宽度对应字宽轴（60=最窄，100=默认最宽，该字体物理上不能超过 100）；粗细对应字重轴。</string>
+			<key>label</key><string>形态（直接填数字）</string>
+			<key>footerText</key><string>拉长=高度轴 HGHT，100 默认，越大越修长（建议 150~300）；宽度=字宽轴 wdth，60 最窄、100 默认；粗细=字重轴 wght，1~1000，默认 400（越大约粗）。</string>
 		</dict>
 
-		<!-- 拉长 HGHT 100-500 -->
 		<dict>
-			<key>cell</key><string>PSSliderTableCell</string>
-			<key>default</key><real>100</real>
+			<key>cell</key><string>PSEditTextCell</string>
+			<key>default</key><string>100</string>
 			<key>key</key><string>Height</string>
-			<key>label</key><string>拉长（高度）</string>
-			<key>min</key><real>100</real>
-			<key>max</key><real>500</real>
+			<key>label</key><string>拉长（高度 100-500）</string>
 			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+			<key>keyboardType</key><string>numbersAndPunctuation</string>
 		</dict>
 
-		<!-- 宽度 wdth 60-100 -->
 		<dict>
-			<key>cell</key><string>PSSliderTableCell</string>
-			<key>default</key><real>100</real>
+			<key>cell</key><string>PSEditTextCell</string>
+			<key>default</key><string>100</string>
 			<key>key</key><string>Width</string>
-			<key>label</key><string>宽度（越小越窄）</string>
-			<key>min</key><real>60</real>
-			<key>max</key><real>100</real>
+			<key>label</key><string>宽度（60-100）</string>
 			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+			<key>keyboardType</key><string>numbersAndPunctuation</string>
 		</dict>
 
-		<!-- 粗细 wght 1-1000 -->
 		<dict>
-			<key>cell</key><string>PSSliderTableCell</string>
-			<key>default</key><real>400</real>
+			<key>cell</key><string>PSEditTextCell</string>
+			<key>default</key><string>400</string>
 			<key>key</key><string>Weight</string>
-			<key>label</key><string>粗细（字重）</string>
-			<key>min</key><real>1</real>
-			<key>max</key><real>1000</real>
+			<key>label</key><string>粗细（1-1000）</string>
 			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+			<key>keyboardType</key><string>numbersAndPunctuation</string>
 		</dict>
 
-		<!-- 通知回缩分组 -->
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>label</key><string>通知上滑回缩</string>
-			<key>footerText</key><string>锁屏有通知出现或上滑时，时间字体自动回缩到下方设定的高度；通知消失后恢复。</string>
+			<key>label</key><string>位置 / 字号 / 颜色</string>
+			<key>footerText</key><string>字号默认 84（与原生大时钟一致）；水平中心 0.5=屏幕正中（0.1~0.9）；顶部 Y 留空或填 118 左右对齐原生；颜色为 6 位十六进制，如 FFFFFF 白、000000 黑。</string>
 		</dict>
 
 		<dict>
-			<key>cell</key><string>PSSwitchCell</string>
-			<key>default</key><true/>
-			<key>key</key><string>ShrinkEnabled</string>
-			<key>label</key><string>启用通知回缩</string>
+			<key>cell</key><string>PSEditTextCell</string>
+			<key>default</key><string>84</string>
+			<key>key</key><string>FontSize</string>
+			<key>label</key><string>字号</string>
 			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+			<key>keyboardType</key><string>numbersAndPunctuation</string>
 		</dict>
 
 		<dict>
-			<key>cell</key><string>PSSliderTableCell</string>
-			<key>default</key><real>100</real>
-			<key>key</key><string>ShrinkHeight</string>
-			<key>label</key><string>回缩后高度</string>
-			<key>min</key><real>100</real>
-			<key>max</key><real>500</real>
+			<key>cell</key><string>PSEditTextCell</string>
+			<key>default</key><string>0.5</string>
+			<key>key</key><string>CenterX</string>
+			<key>label</key><string>水平中心（0.1-0.9）</string>
+			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+			<key>keyboardType</key><string>numbersAndPunctuation</string>
+		</dict>
+
+		<dict>
+			<key>cell</key><string>PSEditTextCell</string>
+			<key>default</key><string>118</string>
+			<key>key</key><string>TopY</string>
+			<key>label</key><string>顶部 Y（pt）</string>
+			<key>defaults</key><string>com.xiaoyu.bigtime</string>
+			<key>keyboardType</key><string>numbersAndPunctuation</string>
+		</dict>
+
+		<dict>
+			<key>cell</key><string>PSEditTextCell</string>
+			<key>default</key><string>FFFFFF</string>
+			<key>key</key><string>ColorHex</string>
+			<key>label</key><string>颜色（十六进制）</string>
 			<key>defaults</key><string>com.xiaoyu.bigtime</string>
 		</dict>
 
-		<!-- 字体选择/导入分组 -->
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>字体文件</string>
-			<key>footerText</key><string>默认使用内置 axs66 可变字体。可从“文件”App 导入 .ttf/.otf/.ttc，再点“选择字体”切换；字体库目录 /var/mobile/BigTime/Fonts。</string>
+			<key>footerText</key><string>默认使用内置 axs66 可变字体。可从“文件”App 导入 .ttf/.otf/.ttc 到 /var/mobile/BigTime/Fonts，再点“选择字体”切换。</string>
 		</dict>
 
 		<dict>
@@ -112,7 +118,6 @@
 			<key>action</key><string>bt_refreshFonts:</string>
 		</dict>
 
-		<!-- 日志 -->
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>诊断</string>

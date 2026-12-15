@@ -1,64 +1,52 @@
 #!/bin/sh
-# BigTime（刘海大字时钟）安装后脚本
-# 只注入 SpringBoard（锁屏大时钟 + 通知列表），不涉及守护进程。
-# 故意不 killall SpringBoard：Sileo 安装完成后提示“注销/Respring”，用户手动注销一次加载新 dylib。
-# 任何一步失败都不阻塞安装（最后 exit 0）。
-#
-# 安装布局（与同机 iPhone13/iOS17/NathanLR+ElleKit 验证过的普通 SB tweak 一致）：
-#   deb 实体放在传统目录 /var/jb/Library/MobileSubstrate/DynamicLibraries/
-#   本脚本把同一份 dylib+filter+内置字体复制到 NathanLR/ElleKit 实际扫描的
-#   /var/jb/usr/lib/TweakInject/。不在 data.tar 硬编码 TweakInject 深层文件（历史事故）。
-#   dylib 内 flock 单例锁保证两个目录都被扫描时只装配一个实例。
+# BigTime postinst：rootless 双目录注入 + 字体库 + 权限
+set -e
 
-JBROOT=""
-for c in /var/jb ""; do
-    if [ -d "$c/Library/MobileSubstrate/DynamicLibraries" ] || [ -d "$c/usr/lib/TweakInject" ]; then
-        JBROOT="$c"
-        break
+JB_ROOT="/var/jb"
+DYLIB_NAME="BigTime.dylib"
+PLIST_NAME="BigTime.plist"
+FONT_NAME="axs66.otf"
+
+# 1) 字体库目录（用户导入字体 + 内置字体）
+mkdir -p /var/mobile/BigTime/Fonts
+chown -R mobile:mobile /var/mobile/BigTime 2>/dev/null || true
+chmod 777 /var/mobile/BigTime /var/mobile/BigTime/Fonts 2>/dev/null || true
+
+# 2) 内置字体放到字体库（供面板枚举/注册）
+SRC_FONT="$JB_ROOT/Library/MobileSubstrate/DynamicLibraries/$FONT_NAME"
+if [ -f "$SRC_FONT" ]; then
+    cp -f "$SRC_FONT" /var/mobile/BigTime/Fonts/"$FONT_NAME" 2>/dev/null || true
+    chmod 666 /var/mobile/BigTime/Fonts/"$FONT_NAME" 2>/dev/null || true
+fi
+
+# 3) 双目录注入：NathanLR v2 守护/进程扫描传统 DynamicLibraries；
+#    普通 SpringBoard tweak 也放 TweakInject。两处都放，保证被扫描到。
+SRC_DYLIB="$JB_ROOT/Library/MobileSubstrate/DynamicLibraries/$DYLIB_NAME"
+SRC_PLIST="$JB_ROOT/Library/MobileSubstrate/DynamicLibraries/$PLIST_NAME"
+
+for DIR in "$JB_ROOT/usr/lib/TweakInject" "$JB_ROOT/Library/MobileSubstrate/DynamicLibraries"; do
+    mkdir -p "$DIR"
+    if [ -f "$SRC_DYLIB" ]; then
+        cp -f "$SRC_DYLIB" "$DIR/$DYLIB_NAME" 2>/dev/null || true
+        chmod 755 "$DIR/$DYLIB_NAME" 2>/dev/null || true
+    fi
+    if [ -f "$SRC_PLIST" ]; then
+        cp -f "$SRC_PLIST" "$DIR/$PLIST_NAME" 2>/dev/null || true
+        chmod 644 "$DIR/$PLIST_NAME" 2>/dev/null || true
     fi
 done
 
-if [ -n "$JBROOT" ]; then
-    DL="$JBROOT/Library/MobileSubstrate/DynamicLibraries"
-    TI="$JBROOT/usr/lib/TweakInject"
+# 4) PreferenceLoader 入口与面板 bundle 权限
+chmod 755 "$JB_ROOT/Library/PreferenceBundles/BigTimePrefs.bundle" 2>/dev/null || true
+find "$JB_ROOT/Library/PreferenceBundles/BigTimePrefs.bundle" -type f -exec chmod 644 {} \; 2>/dev/null || true
+chmod 644 "$JB_ROOT/Library/PreferenceLoader/Preferences/BigTimePrefs.plist" 2>/dev/null || true
 
-    chmod 0755 "$DL/BigTime.dylib" 2>/dev/null || true
-    chmod 0644 "$DL/BigTime.plist" 2>/dev/null || true
-    chmod 0644 "$DL/axs66.otf" 2>/dev/null || true
-
-    if [ -d "$DL" ]; then
-        mkdir -p "$TI" 2>/dev/null || true
-        if [ -d "$TI" ]; then
-            for f in "$DL/BigTime.dylib" "$DL/BigTime.plist" "$DL/axs66.otf"; do
-                [ -f "$f" ] || continue
-                cp -f "$f" "$TI/" 2>/dev/null || true
-                case "$(basename "$f")" in
-                    *.dylib) chmod 0755 "$TI/$(basename "$f")" 2>/dev/null || true ;;
-                    *)       chmod 0644 "$TI/$(basename "$f")" 2>/dev/null || true ;;
-                esac
-            done
-        fi
-    fi
+# 5) 偏好文件默认权限（若已存在则放开，便于面板写入）
+if [ -f /var/mobile/Library/Preferences/com.xiaoyu.bigtime.plist ]; then
+    chmod 666 /var/mobile/Library/Preferences/com.xiaoyu.bigtime.plist 2>/dev/null || true
 fi
 
-# 自定义字体库目录（SB tweak 与设置面板均以 mobile 运行，共用）。
-FONT_DIR="/var/mobile/BigTime/Fonts"
-mkdir -p "$FONT_DIR" 2>/dev/null || true
-chown mobile:mobile /var/mobile/BigTime "$FONT_DIR" 2>/dev/null || \
-    chown 501:501 /var/mobile/BigTime "$FONT_DIR" 2>/dev/null || true
-chmod 0777 /var/mobile/BigTime "$FONT_DIR" 2>/dev/null || true
-
-# 首次安装把内置 axs66.otf 复制到字体库，面板“选择字体”里直接可见；已存在则不覆盖用户文件。
-if [ -n "$JBROOT" ]; then
-    for src in "$JBROOT/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
-               "$JBROOT/usr/lib/TweakInject/axs66.otf"; do
-        if [ -f "$src" ] && [ ! -f "$FONT_DIR/axs66.otf" ]; then
-            cp -f "$src" "$FONT_DIR/axs66.otf" 2>/dev/null || true
-            chmod 0666 "$FONT_DIR/axs66.otf" 2>/dev/null || true
-            chown mobile:mobile "$FONT_DIR/axs66.otf" 2>/dev/null || true
-            break
-        fi
-    done
-fi
+# 6) 清理旧单例锁，避免升级后残留
+rm -f /var/mobile/Library/BigTime.singleton.lock 2>/dev/null || true
 
 exit 0
