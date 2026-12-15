@@ -432,6 +432,30 @@ static UIFont *BTMakeVariableFont(CGFloat size, CGFloat height, CGFloat width, C
     return font;
 }
 
+// 用 CoreText 实测变体字体在代表性字符串（覆盖全部数字+冒号）下的实际字形高度。
+// 关键：HGHT 轴拉高时字形主要向基线下方延伸，UIFont.lineHeight 在个别 iOS 版本上
+// 不随 variation 刷新，直接用 CTFontGetBoundingRectsForGlyphs 量真实 bbox 最可靠。
+static CGFloat BTMeasureGlyphHeight(UIFont *font) {
+    if (!font) return 0;
+    CTFontRef ct = (__bridge CTFontRef)font;
+    NSString *sample = @"00:00";
+    NSUInteger len = sample.length;
+    unichar chars[16];
+    CGGlyph glyphs[16];
+    [sample getCharacters:chars range:NSMakeRange(0, len)];
+    if (!CTFontGetGlyphsForCharacters(ct, chars, glyphs, len)) return 0;
+    CGRect rects[16];
+    CTFontGetBoundingRectsForGlyphs(ct, kCTFontOrientationHorizontal, glyphs, rects, len);
+    CGFloat minY = CGFLOAT_MAX, maxY = -CGFLOAT_MAX;
+    for (NSUInteger i = 0; i < len; i++) {
+        if (rects[i].size.height <= 0) continue;
+        minY = MIN(minY, CGRectGetMinY(rects[i]));
+        maxY = MAX(maxY, CGRectGetMaxY(rects[i]));
+    }
+    if (minY == CGFLOAT_MAX) return 0;
+    return maxY - minY;
+}
+
 // ===================== 全局视图状态 =====================
 static UIView   *gContainer   = nil;
 static UILabel  *gHourLabel   = nil;   // 时钟（时间拆分前段）
@@ -1571,9 +1595,16 @@ static void applyStyles(void) {
     // —— 读取 BigTime 面板参数（缺省值与面板一致） ——
     // 总开关沿用 LockTime 约定的 Enable 键（prefEnabled() 与各 hook 门控都读它），默认开。
     BOOL btOn = prefEnabled();
-    CGFloat btHeight = (CGFloat)readFloat(prefs, @"BTHeight", 180.0);   // HGHT 高度轴 100~500，默认 180 明显拉长
+    CGFloat btHeight = (CGFloat)readFloat(prefs, @"BTHeight", 160.0);   // HGHT 高度轴 100~220，默认 160 优雅拉长（>220 字形会崩坏）
+    // 硬夹紧：即使用户旧偏好里存了 300/500（早期版本无上限），也强制回到安全区间，杜绝字形崩坏/裁切
+    if (btHeight < 100.0) btHeight = 100.0;
+    if (btHeight > 220.0) btHeight = 220.0;
     CGFloat btWidth  = (CGFloat)readFloat(prefs, @"BTWidth", 100.0);    // wdth 宽度轴 60~100
+    if (btWidth < 60.0) btWidth = 60.0;
+    if (btWidth > 100.0) btWidth = 100.0;
     CGFloat btWeight = (CGFloat)readFloat(prefs, @"BTWeight", 400.0);   // wght 粗细轴 1~1000
+    if (btWeight < 1.0) btWeight = 1.0;
+    if (btWeight > 1000.0) btWeight = 1000.0;
     CGFloat btSize   = (CGFloat)readFloat(prefs, @"BTFontSize", 84.0);  // 字号，原生大时钟约 84
     CGFloat btCenterX = (CGFloat)readFloat(prefs, @"BTCenterX", 0.5);   // 水平中心比例 0.1~0.9
     CGFloat btTopY   = (CGFloat)readFloat(prefs, @"BTTopY", 118.0);     // 顶部 Y（pt）
@@ -1589,12 +1620,9 @@ static void applyStyles(void) {
         gHourLabel.hidden = NO;
         gMinuteLabel.hidden = YES;
 
-        // 位置：centerX 为屏幕宽度比例，topY 为顶部；整行宽铺满容器，文字居中向两侧展开
-        CGFloat cx = btCenterX * containerW;
-        CGFloat labelH = btSize * 1.35;   // 给拉长后的字形留足纵向空间，避免裁切
-        placeCentered(gHourLabel, cx, btTopY, labelH, containerW);
-
-        // 字体：优先 axs66 可变字体（带 HGHT/wdth/wght 轴）；失败回退系统粗体，绝不崩
+        // 字体：优先 axs66 可变字体（带 HGHT/wdth/wght 轴）；失败回退系统粗体，绝不崩。
+        // 必须先拿到字体，再按其真实度量计算 label 高度——HGHT 轴拉高时字形主要向基线下方延伸，
+        // 写死字号倍数会导致上下溢出/裁切。
         UIFont *vf = BTMakeVariableFont(btSize, btHeight, btWidth, btWeight);
         if (vf) {
             gHourLabel.font = vf;
@@ -1604,6 +1632,20 @@ static void applyStyles(void) {
         gHourLabel.layer.affineTransform = CGAffineTransformIdentity;  // 不用 transform 拉字形（会糊）
         gHourLabel.textColor = btColor;
         gHourLabel.textAlignment = NSTextAlignmentCenter;
+        gHourLabel.clipsToBounds = NO;   // 显式不裁剪，防止高 HGHT 字形被 label 边界切掉
+
+        // 位置：centerX 为容器宽度比例，topY 为 label 顶部；整行宽铺满容器，文字居中向两侧展开。
+        // label 高度取“字体行高”与“CoreText 实测字形高度”的较大值，再留余量，
+        // 保证 HGHT 轴拉高后字形（尤其向基线下方延伸的部分）绝不被裁切。
+        CGFloat cx = btCenterX * containerW;
+        CGFloat lineH = gHourLabel.font.lineHeight;
+        if (lineH <= 0) lineH = btSize * 1.2;
+        CGFloat glyphH = BTMeasureGlyphHeight(gHourLabel.font);
+        CGFloat baseH = MAX(lineH, glyphH);
+        CGFloat labelH = ceil(baseH * 1.22 + btSize * 0.12);   // 余量：22% + 0.12em，容纳延伸与抗锯齿
+        CGRect lf = CGRectMake(0, btTopY, containerW, labelH);
+        gHourLabel.frame = lf;
+        gHourLabel.center = CGPointMake(cx, btTopY + labelH / 2.0);
 
         // 记录一次实际生效参数，便于诊断（仅在参数变化时写，避免刷屏）
         static NSString *lastBTKey = nil;
@@ -1612,11 +1654,15 @@ static void applyStyles(void) {
                             prefs[@"BTColorHex"] ?: @""];
         if (![curKey isEqualToString:lastBTKey]) {
             lastBTKey = curKey;
+            UIFont *cf = gHourLabel.font;
             writeLog([NSString stringWithFormat:
-                @"[BT-STYLE] on=%d HGHT=%.0f wdth=%.0f wght=%.0f size=%.0f cx=%.3f topY=%.0f color=%@ font=%@",
+                @"[BT-STYLE] on=%d HGHT=%.0f wdth=%.0f wght=%.0f size=%.0f cx=%.3f topY=%.0f color=%@ font=%@ lh=%.1f glyphH=%.1f asc=%.1f desc=%.1f labelFrame=%@ containerW=%.0f anchor=%@",
                 btOn, btHeight, btWidth, btWeight, btSize, btCenterX, btTopY,
                 prefs[@"BTColorHex"] ?: @"FFFFFF",
-                vf ? [NSString stringWithFormat:@"%@ %.1f", vf.fontName, vf.pointSize] : @"SYSTEM-FALLBACK"]);
+                vf ? [NSString stringWithFormat:@"%@ %.1f", vf.fontName, vf.pointSize] : @"SYSTEM-FALLBACK",
+                cf.lineHeight, glyphH, cf.ascender, cf.descender,
+                NSStringFromCGRect(gHourLabel.frame), containerW,
+                gAnchorView ? NSStringFromCGRect(gAnchorView.bounds) : @"nil"]);
         }
     }
 
