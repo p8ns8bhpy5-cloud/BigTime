@@ -522,10 +522,18 @@ static int BTAcquireSingletonLock(void) {
 #pragma mark - 入口
 
 %ctor {
-    int lockState = BTAcquireSingletonLock();
-    if (lockState == -2) return;  // 另一镜像实例已持锁
-
+    // 1) 最先初始化日志并写“进程已加载”铁证（在抢锁之前，确保只要 dylib 被注入就有记录）
     BTLogInit();
+    NSString *procName = [[NSProcessInfo processInfo] processName] ?: @"?";
+    BTLogAlways(@"[CTOR] BigTime dylib 已注入进程: %@ (pid=%d)", procName, getpid());
+
+    // 2) 单例锁（双目录重复注入时只保留一个实例）
+    int lockState = BTAcquireSingletonLock();
+    if (lockState == -2) {
+        BTLogAlways(@"[CTOR] 另一镜像实例已持锁，本实例退出（重复注入，正常）");
+        return;
+    }
+    BTLogAlways(@"[CTOR] 单例锁状态=%d（>=0 表示本实例装配）", lockState);
     BTLogAlways(@"===== BigTime loaded (com.xiaoyu.bigtime) =====");
 
     @autoreleasepool {

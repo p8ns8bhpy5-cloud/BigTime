@@ -1,38 +1,64 @@
 #!/bin/sh
 # BigTime postinst：rootless 双目录注入 + 字体库 + 权限
-set -e
+# 任何一步失败都不阻塞安装（末尾 exit 0），并把安装过程写入诊断日志。
 
 JB_ROOT="/var/jb"
 DYLIB_NAME="BigTime.dylib"
 PLIST_NAME="BigTime.plist"
 FONT_NAME="axs66.otf"
+INSTALL_LOG="/var/mobile/BigTime.install.log"
+
+# 诊断日志（mobile 可写目录）
+log() {
+    echo "[$(date '+%m-%d %H:%M:%S')] $*" >> "$INSTALL_LOG" 2>/dev/null || true
+}
+
+log "===== BigTime postinst 开始 ====="
+log "JB_ROOT=$JB_ROOT"
+
+# 0) 确保诊断日志可写
+touch "$INSTALL_LOG" 2>/dev/null || true
+chmod 666 "$INSTALL_LOG" 2>/dev/null || true
 
 # 1) 字体库目录（用户导入字体 + 内置字体）
-mkdir -p /var/mobile/BigTime/Fonts
-chown -R mobile:mobile /var/mobile/BigTime 2>/dev/null || true
+mkdir -p /var/mobile/BigTime/Fonts 2>/dev/null || true
+chown -R mobile:mobile /var/mobile/BigTime 2>/dev/null || \
+    chown 501:501 /var/mobile/BigTime 2>/dev/null || true
 chmod 777 /var/mobile/BigTime /var/mobile/BigTime/Fonts 2>/dev/null || true
+log "字体库目录就绪 /var/mobile/BigTime/Fonts"
 
 # 2) 内置字体放到字体库（供面板枚举/注册）
 SRC_FONT="$JB_ROOT/Library/MobileSubstrate/DynamicLibraries/$FONT_NAME"
 if [ -f "$SRC_FONT" ]; then
     cp -f "$SRC_FONT" /var/mobile/BigTime/Fonts/"$FONT_NAME" 2>/dev/null || true
     chmod 666 /var/mobile/BigTime/Fonts/"$FONT_NAME" 2>/dev/null || true
+    log "内置字体已复制到字体库"
+else
+    log "警告：未找到内置字体 $SRC_FONT"
 fi
 
-# 3) 双目录注入：NathanLR v2 守护/进程扫描传统 DynamicLibraries；
-#    普通 SpringBoard tweak 也放 TweakInject。两处都放，保证被扫描到。
+# 3) 双目录注入：NathanLR 实际扫描 /var/jb/usr/lib/TweakInject，
+#    传统 DynamicLibraries 也保留（deb 实体所在 + 部分扫描器）。
 SRC_DYLIB="$JB_ROOT/Library/MobileSubstrate/DynamicLibraries/$DYLIB_NAME"
 SRC_PLIST="$JB_ROOT/Library/MobileSubstrate/DynamicLibraries/$PLIST_NAME"
+log "源 dylib 存在: $([ -f "$SRC_DYLIB" ] && echo YES || echo NO) ($SRC_DYLIB)"
+log "源 plist 存在: $([ -f "$SRC_PLIST" ] && echo YES || echo NO) ($SRC_PLIST)"
 
 for DIR in "$JB_ROOT/usr/lib/TweakInject" "$JB_ROOT/Library/MobileSubstrate/DynamicLibraries"; do
-    mkdir -p "$DIR"
-    if [ -f "$SRC_DYLIB" ]; then
-        cp -f "$SRC_DYLIB" "$DIR/$DYLIB_NAME" 2>/dev/null || true
-        chmod 755 "$DIR/$DYLIB_NAME" 2>/dev/null || true
-    fi
-    if [ -f "$SRC_PLIST" ]; then
-        cp -f "$SRC_PLIST" "$DIR/$PLIST_NAME" 2>/dev/null || true
-        chmod 644 "$DIR/$PLIST_NAME" 2>/dev/null || true
+    mkdir -p "$DIR" 2>/dev/null || true
+    if [ -d "$DIR" ]; then
+        if [ -f "$SRC_DYLIB" ]; then
+            cp -f "$SRC_DYLIB" "$DIR/$DYLIB_NAME" 2>/dev/null && log "dylib -> $DIR/$DYLIB_NAME OK" || log "dylib -> $DIR 复制失败"
+            chmod 755 "$DIR/$DYLIB_NAME" 2>/dev/null || true
+        fi
+        if [ -f "$SRC_PLIST" ]; then
+            cp -f "$SRC_PLIST" "$DIR/$PLIST_NAME" 2>/dev/null && log "plist -> $DIR/$PLIST_NAME OK" || log "plist -> $DIR 复制失败"
+            chmod 644 "$DIR/$PLIST_NAME" 2>/dev/null || true
+        fi
+        # 记录目标目录实际内容，便于真机核对
+        log "目录 $DIR 内容: $(ls -1 "$DIR" 2>/dev/null | tr '\n' ' ')"
+    else
+        log "警告：目录不存在且无法创建 $DIR"
     fi
 done
 
@@ -40,6 +66,7 @@ done
 chmod 755 "$JB_ROOT/Library/PreferenceBundles/BigTimePrefs.bundle" 2>/dev/null || true
 find "$JB_ROOT/Library/PreferenceBundles/BigTimePrefs.bundle" -type f -exec chmod 644 {} \; 2>/dev/null || true
 chmod 644 "$JB_ROOT/Library/PreferenceLoader/Preferences/BigTimePrefs.plist" 2>/dev/null || true
+log "面板 bundle / 入口 plist 权限已设置"
 
 # 5) 偏好文件默认权限（若已存在则放开，便于面板写入）
 if [ -f /var/mobile/Library/Preferences/com.xiaoyu.bigtime.plist ]; then
@@ -48,5 +75,9 @@ fi
 
 # 6) 清理旧单例锁，避免升级后残留
 rm -f /var/mobile/Library/BigTime.singleton.lock 2>/dev/null || true
+
+# 7) 诊断日志权限放开，供 mobile 读取
+chmod 666 "$INSTALL_LOG" 2>/dev/null || true
+log "===== BigTime postinst 结束（请手动注销 SpringBoard 后生效）====="
 
 exit 0

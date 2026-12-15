@@ -15,7 +15,7 @@
 static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.xiaoyu.bigtime.plist";
 static NSString *const kFontsDir = @"/var/mobile/BigTime/Fonts";
 static NSString *const kPrefsChangedNotification = @"com.xiaoyu.bigtime.prefschanged";
-static NSString *const kLogPath = @"/var/mobile/Library/BigTime.log";
+static NSString *const kLogPath = @"/var/mobile/BigTime.log";
 
 @interface BigTimePrefsRootListController () <UIDocumentPickerDelegate>
 @end
