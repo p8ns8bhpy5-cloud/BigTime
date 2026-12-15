@@ -540,6 +540,33 @@ static UILabel  *gLunarLabel = nil;
 static NSString *gCachedLunarText = @"";
 static NSInteger gCachedLunarDay = -1;
 
+// ===================== BigTime 时间渲染缓存 + 通知/音乐回缩状态机 =====================
+// applyStyles 读取偏好后写入 gBT* 缓存；回缩动画每帧只改 HGHT/topY 并复用缓存，避免动画中读 plist。
+static CGFloat   gBTWidth = 100.0;     // wdth 宽度轴（回缩时不变）
+static CGFloat   gBTWeight = 400.0;    // wght 粗细轴（回缩时不变）
+static CGFloat   gBTSize = 84.0;       // 字号（回缩时不变——“只收长度”）
+static CGFloat   gBTCenterX = 0.5;     // 水平中心比例（回缩时不变）
+static CGFloat   gBTContainerW = 320.0;
+static UIColor  *gBTColor = nil;
+static CGFloat   gBTBaseAxis = 160.0;  // 用户偏好的基础 HGHT（未回缩）
+static CGFloat   gBTBaseTopY = 118.0;  // 用户偏好的基础顶部 Y（未回缩）
+
+// 回缩功能参数（面板可调）
+static BOOL      gShrinkEnabled = YES;
+static CGFloat   gShrinkHeight = 100.0;  // 回缩到的 HGHT 轴值（默认 100=收回拉长长度）
+static CGFloat   gShrinkUpY = 40.0;      // 回缩时整体上移量（pt），给通知/音乐让位
+// 回缩运行时状态
+static BOOL      gShrinkActive = NO;     // 目标态：锁屏上是否存在通知/音乐卡片
+static CGFloat   gShrinkAxis = 160.0;    // 动画当前 HGHT
+static CGFloat   gShrinkTopY = 118.0;    // 动画当前顶部 Y
+static CGFloat   gShrinkTargetAxis = 160.0;
+static CGFloat   gShrinkTargetTopY = 118.0;
+static CADisplayLink *gShrinkLink = nil;
+static BOOL      gShrinkAnimating = NO;
+static NSTimeInterval gShrinkLastPoll = 0;
+static NSTimeInterval gShrinkLastFound = 0;
+static NSTimeInterval gShrinkLastScanLog = 0;
+
 // ===================== 系统锁屏小组件（widget）移动状态 =====================
 // 只移动系统原生锁屏小组件/封面卡片；本插件自定义的时间/日期/星期/文本标签始终不受影响。
 // 小组件垂直偏移（数值模式）：正下移 / 负上移 / 0 原位
@@ -1607,6 +1634,244 @@ static void relinkIfNeeded(void) {
         NSStringFromClass([anchor class]), NSStringFromClass([anchor.window class]), unclipped]);
 }
 
+// ===================== BigTime 时间渲染（applyStyles 与回缩动画共用） =====================
+// 用指定 HGHT 轴与顶部 Y 渲染时间 label；宽度/粗细/字号/水平中心/颜色/容器宽用 gBT* 缓存。
+// 回缩动画每帧只改 axis/topY，其余参数保持不变——即“只收缩垂直长度，宽度/粗细/字号不动”。
+static void BTApplyTimeLayout(CGFloat axis, CGFloat topY) {
+    if (!gHourLabel || !gContainer) return;
+    CGFloat containerW = gBTContainerW > 0.0 ? gBTContainerW : gContainer.bounds.size.width;
+    if (containerW <= 0.0) containerW = [UIScreen mainScreen].bounds.size.width;
+
+    UIFont *vf = BTMakeVariableFont(gBTSize, axis, gBTWidth, gBTWeight);
+    if (vf) {
+        gHourLabel.font = vf;
+    } else {
+        gHourLabel.font = [UIFont systemFontOfSize:gBTSize weight:UIFontWeightSemibold];
+    }
+    gHourLabel.layer.affineTransform = CGAffineTransformIdentity;
+    gHourLabel.textColor = gBTColor ?: [UIColor whiteColor];
+    gHourLabel.textAlignment = NSTextAlignmentCenter;
+    gHourLabel.clipsToBounds = NO;
+
+    CGFloat cx = gBTCenterX * containerW;
+    CGFloat lineH = gHourLabel.font.lineHeight;
+    if (lineH <= 0.0) lineH = gBTSize * 1.2;
+    CGFloat gMinY = 0.0, gMaxY = 0.0;
+    CGFloat glyphH = BTMeasureGlyphBounds(gHourLabel.font, &gMinY, &gMaxY);
+    if (glyphH <= 0.0) {
+        CGFloat factor = 0.73 + MAX(0.0, axis - 100.0) * 0.0052;
+        glyphH = gBTSize * factor;
+        gMinY = -glyphH * 0.6;
+        gMaxY = glyphH * 0.4;
+    }
+    CGFloat needH = ceil(MAX(lineH, glyphH) + gBTSize * 0.10);
+    if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
+        ((BTTimeLabel *)gHourLabel).btNeededHeight = needH;
+    }
+    CGFloat maxGlyphH = BTMaxGlyphHeight(gBTSize);
+    CGFloat labelH = ceil(maxGlyphH * 1.10 + gBTSize * 0.20);
+    CGFloat labelX = cx - containerW / 2.0;
+    gHourLabel.frame = CGRectMake(labelX, topY, containerW, labelH);
+    [gHourLabel setNeedsLayout];
+    [gHourLabel layoutIfNeeded];
+}
+
+// ===================== 通知 / 音乐播放器出现时：时间高度回缩状态机 =====================
+// 检测：锁屏 window 视图树递归找“通知卡片”或“音乐媒体控件”（不依赖私有数据模型，只看视图几何/类名）。
+// 动画：CADisplayLink 指数插值 HGHT 轴与顶部 Y，平滑收缩/恢复；到达目标后暂停省电。
+// 触发：gTimer 0.12s tick 内 0.2s 节流轮询 + 现有通知布局 hook 回调（BTShrinkSchedulePoll）。
+
+// CADisplayLink 的 target 必须是 ObjC 对象，用一个轻量驱动类转发到 C 函数。
+static void BTShrinkTick(CADisplayLink *link);
+
+@interface BTShrinkDriver : NSObject
++ (instancetype)shared;
+- (void)tick:(CADisplayLink *)link;
+@end
+@implementation BTShrinkDriver
++ (instancetype)shared {
+    static BTShrinkDriver *inst;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [[BTShrinkDriver alloc] init]; });
+    return inst;
+}
+- (void)tick:(CADisplayLink *)link { BTShrinkTick(link); }
+@end
+
+static UIWindow *BTFindKeyWindow(void) {
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.isKeyWindow) return w;
+            }
+        }
+    }
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w) return w;
+            }
+        }
+    }
+    return nil;
+}
+
+// 递归扫描：命中通知卡片/音乐控件返回 YES；outTop 输出最靠上命中视图相对 window 的顶部 y。
+static BOOL BTShrinkScanView(UIView *view, UIWindow *win, CGFloat *outTop, NSString **outClass) {
+    if (!view) return NO;
+    NSString *cn = NSStringFromClass(view.class) ?: @"";
+    BOOL isNotif = [cn containsString:@"Notification"] || [cn containsString:@"Platter"] ||
+                   [cn containsString:@"LongLook"] || [cn containsString:@"ShortLook"] ||
+                   [cn containsString:@"NotificationBanner"];
+    BOOL isMedia = [cn containsString:@"MediaControls"] || [cn containsString:@"NowPlaying"] ||
+                   [cn containsString:@"PlayingView"] || [cn containsString:@"MediaPlayer"];
+    // 排除列表/控制器/封面容器本身（它们类名也含 Notification，但不是卡片）
+    BOOL isContainer = [cn containsString:@"ListView"] || [cn containsString:@"ListViewController"] ||
+                       [cn containsString:@"CoverSheet"] || [cn containsString:@"NotificationList"];
+    BOOL hit = NO;
+    if ((isNotif || isMedia) && !isContainer &&
+        view.bounds.size.width > 120.0 && view.bounds.size.height > 40.0 &&
+        !view.hidden && view.alpha > 0.05 && view.window) {
+        CGRect r = [view convertRect:view.bounds toView:win];
+        if (CGRectGetMaxY(r) > 0.0 && CGRectGetMinY(r) < win.bounds.size.height) {
+            CGFloat top = CGRectGetMinY(r);
+            if (outTop && top < *outTop) { *outTop = top; if (outClass) *outClass = cn; }
+            hit = YES;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (BTShrinkScanView(sub, win, outTop, outClass)) hit = YES;
+    }
+    return hit;
+}
+
+static void BTShrinkStopLink(void) {
+    if (gShrinkLink) {
+        [gShrinkLink invalidate];
+        gShrinkLink = nil;
+    }
+    gShrinkAnimating = NO;
+}
+
+static void BTShrinkTick(CADisplayLink *link) {
+    @try {
+        double diffA = gShrinkTargetAxis - gShrinkAxis;
+        double diffY = gShrinkTargetTopY - gShrinkTopY;
+        if (fabs(diffA) < 0.5 && fabs(diffY) < 0.5) {
+            gShrinkAxis = gShrinkTargetAxis;
+            gShrinkTopY = gShrinkTargetTopY;
+            BTApplyTimeLayout(gShrinkAxis, gShrinkTopY);
+            BTShrinkStopLink();
+            return;
+        }
+        gShrinkAxis += diffA * 0.18;
+        gShrinkTopY += diffY * 0.18;
+        BTApplyTimeLayout(gShrinkAxis, gShrinkTopY);
+    } @catch (NSException *e) {
+        // 动画帧异常绝不能拖垮 SpringBoard：停掉动画并复位到基础态
+        writeLog([NSString stringWithFormat:@"[SHRINK-ERR] tick: %@", e]);
+        BTShrinkStopLink();
+        gShrinkActive = NO;
+        gShrinkAxis = gBTBaseAxis;
+        gShrinkTopY = gBTBaseTopY;
+        BTApplyTimeLayout(gBTBaseAxis, gBTBaseTopY);
+    }
+}
+
+static void BTShrinkStartAnim(void) {
+    if (gShrinkAnimating) return;
+    gShrinkAnimating = YES;
+    if (!gShrinkLink) {
+        gShrinkLink = [CADisplayLink displayLinkWithTarget:[BTShrinkDriver shared]
+                                                  selector:@selector(tick:)];
+        [gShrinkLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
+    gShrinkLink.paused = NO;
+}
+
+// 根据当前 active 态计算目标轴/顶部并启动动画
+static void BTShrinkApplyTarget(void) {
+    if (gShrinkActive) {
+        gShrinkTargetAxis = gShrinkHeight;
+        gShrinkTargetTopY = gBTBaseTopY - gShrinkUpY;
+    } else {
+        gShrinkTargetAxis = gBTBaseAxis;
+        gShrinkTargetTopY = gBTBaseTopY;
+    }
+    if (gShrinkTargetAxis < 100.0) gShrinkTargetAxis = 100.0;
+    if (gShrinkTargetAxis > 500.0) gShrinkTargetAxis = 500.0;
+    if (gShrinkTargetTopY < 0.0) gShrinkTargetTopY = 0.0;
+    BTShrinkStartAnim();
+    // 记录 anchor/container/label 的 frame 与 transform，便于真机判断系统是否同时移动/缩放锚点（避免双重位移）
+    NSString *anchorInfo = gAnchorView ? [NSString stringWithFormat:@"%@ frame=%@ tf=%@",
+        NSStringFromClass([gAnchorView class]),
+        NSStringFromCGRect(gAnchorView.frame),
+        NSStringFromCGAffineTransform(gAnchorView.transform)] : @"nil";
+    NSString *containerInfo = gContainer ? [NSString stringWithFormat:@"frame=%@ tf=%@",
+        NSStringFromCGRect(gContainer.frame),
+        NSStringFromCGAffineTransform(gContainer.transform)] : @"nil";
+    NSString *labelInfo = gHourLabel ? [NSString stringWithFormat:@"frame=%@ tf=%@",
+        NSStringFromCGRect(gHourLabel.frame),
+        NSStringFromCGAffineTransform(gHourLabel.transform)] : @"nil";
+    writeLog([NSString stringWithFormat:
+        @"[SHRINK] active=%d targetAxis=%.0f targetTopY=%.0f baseAxis=%.0f baseTopY=%.0f upY=%.0f\n  anchor=%@\n  container=%@\n  label=%@",
+        gShrinkActive, gShrinkTargetAxis, gShrinkTargetTopY,
+        gBTBaseAxis, gBTBaseTopY, gShrinkUpY,
+        anchorInfo, containerInfo, labelInfo]);
+}
+
+// 轮询入口（gTimer 每 tick 调用，内部 0.2s 节流）
+static void BTShrinkPoll(void) {
+    if (!gShrinkEnabled || !gLockVisible || !gContainer) return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - gShrinkLastPoll < 0.2) return;
+    gShrinkLastPoll = now;
+
+    @try {
+        // 优先扫时间容器所在的锁屏窗口（通知/音乐卡片与大时间同窗口），兜底 keyWindow
+        UIWindow *win = gContainer.window ?: BTFindKeyWindow();
+        if (!win) return;
+        CGFloat top = CGFLOAT_MAX;
+        NSString *foundClass = nil;
+        BOOL found = BTShrinkScanView(win, win, &top, &foundClass);
+
+        if (found) {
+            gShrinkLastFound = now;
+            if (!gShrinkActive) {
+                gShrinkActive = YES;
+                BTShrinkApplyTarget();
+            }
+            // 扫描详情节流日志（每 2s 最多一条），便于真机确认检测到的卡片类型/顶部
+            if (now - gShrinkLastScanLog > 2.0) {
+                gShrinkLastScanLog = now;
+                writeLog([NSString stringWithFormat:@"[SHRINK-SCAN] hit=%@ top=%.0f", foundClass ?: @"?", top]);
+            }
+        } else if (gShrinkActive && now - gShrinkLastFound > 0.35) {
+            // 卡片消失后延迟 0.35s 再恢复，避免通知短暂消失造成抖动
+            gShrinkActive = NO;
+            BTShrinkApplyTarget();
+        }
+    } @catch (NSException *e) {
+        // 视图树遍历异常绝不影响锁屏主流程：记录并保持当前状态，下轮再试
+        writeLog([NSString stringWithFormat:@"[SHRINK-ERR] poll: %@", e]);
+    }
+}
+
+// 通知布局 hook 回调：只做轻量调度（节流由 Poll 内部保证）
+static void BTShrinkSchedulePoll(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{ BTShrinkPoll(); });
+}
+
+// 锁屏消失/解锁：停止动画并复位，下次出现重新检测
+static void BTShrinkReset(void) {
+    BTShrinkStopLink();
+    gShrinkActive = NO;
+    gShrinkAxis = gBTBaseAxis;
+    gShrinkTopY = gBTBaseTopY;
+    gShrinkTargetAxis = gBTBaseAxis;
+    gShrinkTargetTopY = gBTBaseTopY;
+}
+
 // ===================== 样式应用（必须主线程） =====================
 static void applyStyles(void) {
     if (![NSThread isMainThread]) {
@@ -1678,8 +1943,29 @@ static void applyStyles(void) {
     UIColor *btColor = parseHexColor(prefs[@"BTColorHex"] ?: @"FFFFFF", prefs, @"BTColorHex");
     if (!btColor) btColor = [UIColor whiteColor];
 
+    // —— 通知/音乐回缩参数（默认开启：有通知或音乐播放器时只收垂直长度并上移） ——
+    gShrinkEnabled = (readInt(prefs, @"BTShrinkEnabled", 1) != 0);
+    gShrinkHeight = (CGFloat)readFloat(prefs, @"BTShrinkHeight", 100.0);
+    if (gShrinkHeight < 100.0) gShrinkHeight = 100.0;
+    if (gShrinkHeight > 500.0) gShrinkHeight = 500.0;
+    gShrinkUpY = (CGFloat)readFloat(prefs, @"BTShrinkUpY", 40.0);
+    if (gShrinkUpY < 0.0) gShrinkUpY = 0.0;
+    if (gShrinkUpY > 200.0) gShrinkUpY = 200.0;
+
+    // 写入渲染缓存（回缩动画每帧复用，不读 plist）
+    gBTWidth = btWidth;
+    gBTWeight = btWeight;
+    gBTSize = btSize;
+    gBTCenterX = btCenterX;
+    gBTContainerW = containerW;
+    gBTColor = btColor;
+    gBTBaseAxis = btHeight;
+    gBTBaseTopY = btTopY;
+
     if (!btOn) {
         // 总开关关闭：隐藏自定义大时间，恢复系统原生时间
+        BTShrinkStopLink();
+        gShrinkActive = NO;
         gHourLabel.hidden = YES;
         gMinuteLabel.hidden = YES;
         restoreNativeTime();
@@ -1687,67 +1973,49 @@ static void applyStyles(void) {
         gHourLabel.hidden = NO;
         gMinuteLabel.hidden = YES;
 
-        // 字体：优先 axs66 可变字体（带 HGHT/wdth/wght 轴）；失败回退系统粗体，绝不崩。
-        // 必须先拿到字体，再按其真实度量计算 label 高度——HGHT 轴拉高时字形主要向基线下方延伸，
-        // 写死字号倍数会导致上下溢出/裁切。
-        UIFont *vf = BTMakeVariableFont(btSize, btHeight, btWidth, btWeight);
-        if (vf) {
-            gHourLabel.font = vf;
+        // 计算本次应渲染的 axis/topY：回缩态用回缩轴+上移，否则用用户基础值。
+        // applyStyles 是配置变化/锁屏出现时的权威刷新：动画未在跑时直接对齐目标，避免从旧值缓慢过渡。
+        CGFloat renderAxis = btHeight;
+        CGFloat renderTopY = btTopY;
+        if (gShrinkEnabled) {
+            gShrinkTargetAxis = gShrinkActive ? gShrinkHeight : btHeight;
+            gShrinkTargetTopY = gShrinkActive ? (btTopY - gShrinkUpY) : btTopY;
+            if (!gShrinkAnimating) {
+                gShrinkAxis = gShrinkTargetAxis;
+                gShrinkTopY = gShrinkTargetTopY;
+            }
+            renderAxis = gShrinkAxis;
+            renderTopY = gShrinkTopY;
         } else {
-            gHourLabel.font = [UIFont systemFontOfSize:btSize weight:UIFontWeightSemibold];
+            BTShrinkStopLink();
+            gShrinkActive = NO;
+            gShrinkAxis = btHeight;
+            gShrinkTopY = btTopY;
+            gShrinkTargetAxis = btHeight;
+            gShrinkTargetTopY = btTopY;
         }
-        gHourLabel.layer.affineTransform = CGAffineTransformIdentity;  // 不用 transform 拉字形（会糊）
-        gHourLabel.textColor = btColor;
-        gHourLabel.textAlignment = NSTextAlignmentCenter;
-        gHourLabel.clipsToBounds = NO;   // 显式不裁剪，防止高 HGHT 字形被 label 边界切掉
-
-        // 位置锚点（按用户要求）：
-        //  · 垂直：以“顶部”为基数向下拉长——label 顶部固定在 btTopY，文字顶部对齐，HGHT 增大只向下延伸；
-        //  · 水平：以“顶部中点”为中心——label 铺满容器、textAlignment=center，字体变宽时向左右对称扩散。
-        //  · 容器高度按轴最大值 HGHT=500 的实测字形高度固定预留，任何轴值都不裁切。
-        CGFloat cx = btCenterX * containerW;
-        CGFloat lineH = gHourLabel.font.lineHeight;
-        if (lineH <= 0) lineH = btSize * 1.2;
-        CGFloat gMinY = 0, gMaxY = 0;
-        CGFloat glyphH = BTMeasureGlyphBounds(gHourLabel.font, &gMinY, &gMaxY);
-        // 兜底：若 CoreText 测量失败，用字号×轴系数估算（HGHT 越大越高）
-        if (glyphH <= 0) {
-            CGFloat factor = 0.73 + MAX(0, btHeight - 100.0) * 0.0052;  // 实测 HGHT100≈0.73em，每+100 约+0.52em
-            glyphH = btSize * factor;
-            gMinY = -glyphH * 0.6; gMaxY = glyphH * 0.4;
-        }
-        // 当前 HGHT 下文字绘制所需高度（取行高与实测字形高的较大值 + 0.1em 余量），交给 BTTimeLabel 顶部对齐
-        CGFloat needH = ceil(MAX(lineH, glyphH) + btSize * 0.10);
-        if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
-            ((BTTimeLabel *)gHourLabel).btNeededHeight = needH;
-        }
-        // label 容器高度固定按 HGHT=500 最大值预留（+10% 余量 +0.2em），不随当前 HGHT 变化
-        CGFloat maxGlyphH = BTMaxGlyphHeight(btSize);
-        CGFloat labelH = ceil(maxGlyphH * 1.10 + btSize * 0.20);
-        // 顶部 y=btTopY 固定；水平中心 cx（label 宽=容器宽，x=cx-containerW/2）
-        CGFloat labelX = cx - containerW / 2.0;
-        gHourLabel.frame = CGRectMake(labelX, btTopY, containerW, labelH);
-        gHourLabel.clipsToBounds = NO;
-        [gHourLabel setNeedsLayout];
-        [gHourLabel layoutIfNeeded];
+        BTApplyTimeLayout(renderAxis, renderTopY);
 
         // 记录一次实际生效参数，便于诊断（仅在参数变化时写，避免刷屏）
         static NSString *lastBTKey = nil;
-        NSString *curKey = [NSString stringWithFormat:@"%.1f|%.1f|%.1f|%.1f|%.3f|%.1f|%@",
+        NSString *curKey = [NSString stringWithFormat:@"%.1f|%.1f|%.1f|%.1f|%.3f|%.1f|%@|shrink%d:%.0f/%.0f",
                             btHeight, btWidth, btWeight, btSize, btCenterX, btTopY,
-                            prefs[@"BTColorHex"] ?: @""];
+                            prefs[@"BTColorHex"] ?: @"",
+                            gShrinkEnabled, gShrinkHeight, gShrinkUpY];
         if (![curKey isEqualToString:lastBTKey]) {
             lastBTKey = curKey;
             UIFont *cf = gHourLabel.font;
             writeLog([NSString stringWithFormat:
-                @"[BT-STYLE] on=%d HGHT=%.0f wdth=%.0f wght=%.0f size=%.0f cx=%.3f topY=%.0f color=%@ font=%@ lh=%.1f glyphH=%.1f glyphY=[%.1f,%.1f] needH=%.1f maxGlyphH=%.1f labelH=%.1f labelFrame=%@ containerW=%.0f anchor=%@",
+                @"[BT-STYLE] on=%d HGHT=%.0f wdth=%.0f wght=%.0f size=%.0f cx=%.3f topY=%.0f color=%@ font=%@ lh=%.1f labelFrame=%@ containerW=%.0f shrink=%d active=%d renderAxis=%.0f renderTopY=%.0f anchor=%@",
                 btOn, btHeight, btWidth, btWeight, btSize, btCenterX, btTopY,
                 prefs[@"BTColorHex"] ?: @"FFFFFF",
-                vf ? [NSString stringWithFormat:@"%@ %.1f", vf.fontName, vf.pointSize] : @"SYSTEM-FALLBACK",
-                cf.lineHeight, glyphH, gMinY, gMaxY, needH, maxGlyphH, labelH,
-                NSStringFromCGRect(gHourLabel.frame), containerW,
+                cf.fontName ?: @"SYSTEM-FALLBACK",
+                cf.lineHeight, NSStringFromCGRect(gHourLabel.frame), containerW,
+                gShrinkEnabled, gShrinkActive, renderAxis, renderTopY,
                 gAnchorView ? NSStringFromCGRect(gAnchorView.bounds) : @"nil"]);
         }
+        // 锁屏出现/配置刷新后立即轮询一次（内部有节流，首次 gShrinkLastPoll=0 会执行）
+        BTShrinkPoll();
     }
 
     // —— 日期 / 星期 / 农历（同一设置组，共用总开关与英文开关） ——
@@ -1828,6 +2096,8 @@ static void startTimerIfNeeded(void) {
         }
         // 高频：仅重放缓存指针，把 widget / 锁头位置即时钉回
         replayCachedTracks();
+        // 通知/音乐卡片出现/消失检测（内部 0.2s 节流，命中后驱动回缩动画）
+        BTShrinkPoll();
         gExtraTick++;
         if (gExtraTick % 4 == 0) {
             // 每 ~0.5s 全树发现新实例并补套偏移
@@ -1873,6 +2143,7 @@ static void lockScreenDidDisappear(NSString *source) {
     writeLog([NSString stringWithFormat:@"[DISAPPEAR] source=%@", source]);
     dispatch_async(dispatch_get_main_queue(), ^{
         stopTimer();
+        BTShrinkReset();
         gContainer.hidden = YES;
     });
 }
@@ -2241,11 +2512,11 @@ static BOOL gDateRestoring = NO;
 %hook NCNotificationStructuredListViewController
 - (void)viewWillLayoutSubviews {
     %orig;
-    if (prefEnabled()) reapplyTrackedWidgets();
+    if (prefEnabled()) { reapplyTrackedWidgets(); BTShrinkSchedulePoll(); }
 }
 - (void)viewDidLayoutSubviews {
     %orig;
-    if (prefEnabled()) reapplyTrackedWidgets();
+    if (prefEnabled()) { reapplyTrackedWidgets(); BTShrinkSchedulePoll(); }
 }
 %end
 
@@ -2254,11 +2525,11 @@ static BOOL gDateRestoring = NO;
 %hook NCNotificationListView
 - (void)layoutSubviews {
     %orig;
-    if (prefEnabled()) replayCachedTracks();
+    if (prefEnabled()) { replayCachedTracks(); BTShrinkSchedulePoll(); }
 }
 - (void)didMoveToWindow {
     %orig;
-    if (prefEnabled()) replayCachedTracks();
+    if (prefEnabled()) { replayCachedTracks(); BTShrinkSchedulePoll(); }
 }
 %end
 
