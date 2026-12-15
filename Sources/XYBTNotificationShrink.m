@@ -61,9 +61,11 @@ static const NSTimeInterval kRelaxDelay = 0.35;
     if (self.installed) return;
     self.installed = YES;
 
-    // 通知列表：setFrame: / didMoveToWindow / layoutSubviews
+    // 通知列表：didMoveToWindow / layoutSubviews（布局时机已足够覆盖通知出现/上滑）。
+    // 注意：绝不 hook setFrame: —— 它的参数是 CGRect 结构体（arm64 走 x2/x3 双寄存器），
+    // 用 imp_implementationWithBlock 的 id 签名透传会 ABI 错配导致 SpringBoard 崩溃循环。
     [self hookClass:@"NCNotificationListView"
-           selectors:@[@"setFrame:", @"didMoveToWindow", @"layoutSubviews"]
+           selectors:@[@"didMoveToWindow", @"layoutSubviews"]
            handler:^(id selfObj, SEL _cmd, ...) {
         [XYBTNotificationShrink.shared scheduleRecalculate];
     }];
@@ -121,44 +123,50 @@ static const NSTimeInterval kRelaxDelay = 0.35;
                              [NSValue valueWithPointer:origIMP],
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    // 用 block 作为 IMP：block 签名需与方法一致。这里统一用一个 trampoline，
-    // 依据 selector 参数个数转发。为稳妥，对无参/单参/双参分别构造。
-    unsigned argCount = method_getNumberOfArguments(m); // 含 self,_cmd
-    const char *typeEnc = method_getTypeEncoding(m) ?: "";
-
+    // 用 block 作为 IMP：block 签名必须与方法 ABI 严格一致。
+    // 关键：不能用 method_getTypeEncoding 字符串下标猜参数类型（编码串含返回类型、
+    // 帧大小、偏移数字，下标极易错位）。必须用 method_getArgumentType 取“第 N 个参数”
+    // 的真实类型。这里只安全支持：无参方法、单 BOOL/char、单对象 id/Class。
+    // 遇到结构体（{，如 CGRect/CGPoint）、double/float、指针/块等一律跳过，绝不替换，
+    // 否则 arm64 寄存器/栈参数错位会直接 EXC_BAD_ACCESS 导致循环注销。
+    unsigned argCount = method_getNumberOfArguments(m); // 含 self(_arg0)、_cmd(_arg1)
     IMP replacement = NULL;
+
     if (argCount <= 2) {
+        // 无参实例方法：(id self, SEL _cmd)
         replacement = imp_implementationWithBlock(^(id selfObj, SEL _cmd) {
             @try { handler(selfObj, _cmd); } @catch (__unused NSException *e) {}
             IMP orig = [self origIMPForClass:cls selector:sel];
             if (orig) ((void (*)(id, SEL))orig)(selfObj, _cmd);
         });
     } else if (argCount == 3) {
-        // 单参数（id / BOOL / CGRect 等）。CGRect 是结构体，走不同 ABI，需按类型编码区分。
-        char argType = typeEnc[2] ? typeEnc[2] : '@';
-        if (argType == '{') {
-            // CGRect 参数（setFrame:）：结构体按值传递，arm64 下通过 x2/x3 或栈，
-            // 直接用原 IMP 调用时必须原样透传。为避免 ABI 错误，这里不替换 setFrame: 的
-            // 结构体参数，改为 hook 无参的 layoutSubviews/didMoveToWindow 即可覆盖布局时机。
-            // 因此跳过 setFrame:（在 selectors 里保留但在此安全跳过）。
-            XYBTLog(@"[Shrink] skip struct-arg hook %@ %@", NSStringFromClass(cls), NSStringFromSelector(sel));
-            return;
-        } else if (argType == 'B' || argType == 'c') {
+        char argType[64] = {0};
+        method_getArgumentType(m, 2, argType, sizeof(argType)); // 第一个实际参数
+        char t = argType[0];
+        if (t == 'B' || t == 'c' || t == 'C') {
+            // BOOL / char / unsigned char（arm64 上都是整数寄存器，按 BOOL 透传安全）。
             replacement = imp_implementationWithBlock(^(id selfObj, SEL _cmd, BOOL arg) {
                 @try { handler(selfObj, _cmd, arg); } @catch (__unused NSException *e) {}
                 IMP orig = [self origIMPForClass:cls selector:sel];
                 if (orig) ((void (*)(id, SEL, BOOL))orig)(selfObj, _cmd, arg);
             });
-        } else {
+        } else if (t == '@' || t == '#') {
+            // 对象 / 类。
             replacement = imp_implementationWithBlock(^(id selfObj, SEL _cmd, id arg) {
                 @try { handler(selfObj, _cmd, arg); } @catch (__unused NSException *e) {}
                 IMP orig = [self origIMPForClass:cls selector:sel];
                 if (orig) ((void (*)(id, SEL, id))orig)(selfObj, _cmd, arg);
             });
+        } else {
+            // 结构体/浮点/指针等：ABI 不安全，跳过（不调用 method_setImplementation，原方法不变）。
+            XYBTLogAlways(@"[Shrink] skip unsafe-arg hook %@ %@ type=%s",
+                          NSStringFromClass(cls), NSStringFromSelector(sel), argType);
+            return;
         }
     } else {
-        // 多参数方法本插件不 hook（当前目标方法最多单参）。
-        XYBTLog(@"[Shrink] skip multi-arg hook %@ %@ argc=%u", NSStringFromClass(cls), NSStringFromSelector(sel), argCount);
+        // 多参数方法本插件不 hook。
+        XYBTLogAlways(@"[Shrink] skip multi-arg hook %@ %@ argc=%u",
+                      NSStringFromClass(cls), NSStringFromSelector(sel), argCount);
         return;
     }
 

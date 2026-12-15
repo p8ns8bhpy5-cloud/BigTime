@@ -109,8 +109,16 @@ static const void *kXYBTLabelStateKey = &kXYBTLabelStateKey;
         XYBTLogAlways(@"[Clock] attach time label class=%@ text=%@ font=%@ host=%@",
                       NSStringFromClass(label.class), text, label.font,
                       NSStringFromClass(host.class));
+        [self applyToLabel:label state:st];
+    } else {
+        // 已挂接：仅当文本变化（如分钟跳动 12:24→12:25）时才重新应用，
+        // 避免宿主 layoutSubviews 高频遍历导致每次都重建字体/setFont/改 frame
+        // （对 _UIAnimatingLabel 这类系统动画 label 会引发布局/动画崩溃循环）。
+        NSString *last = st.lastText ?: @"";
+        if (![last isEqualToString:text]) {
+            [self applyToLabel:label state:st];
+        }
     }
-    [self applyToLabel:label state:st];
 }
 
 // 纯时钟宿主（不含日期/星期）：这些子树内的纯数字 label 才可能是小时/分钟分量。
@@ -164,7 +172,10 @@ static const void *kXYBTLabelStateKey = &kXYBTLabelStateKey;
         [[head stringByTrimmingCharactersInSet:digits] length] <= 2; // 允许“上午 ”等前缀
     BOOL tailOk = tail.length > 0 &&
         [[tail stringByTrimmingCharactersInSet:digits] length] <= 4; // 允许 “30 PM”
-    return headOk && tailOk;
+    // 关键：冒号两侧必须至少各含一个数字，排除 “–:––” 这类占位符/破折号文本。
+    BOOL headHasDigit = [head rangeOfCharacterFromSet:digits].location != NSNotFound;
+    BOOL tailHasDigit = [tail rangeOfCharacterFromSet:digits].location != NSNotFound;
+    return headOk && tailOk && headHasDigit && tailHasDigit;
 }
 
 #pragma mark - 应用字体
@@ -246,36 +257,17 @@ static const void *kXYBTLabelStateKey = &kXYBTLabelStateKey;
 }
 
 - (void)adjustFrameForLabel:(UILabel *)label font:(CTFontRef)font text:(NSString *)text state:(XYBTLabelState *)st {
+    // 止血版：不主动写 label.frame。
+    // 原因：大时钟是 _UIAnimatingLabel（系统数字滚动动画 label），其 frame 由系统布局/
+    // 动画状态机严格管理；外部在 layoutSubviews 里反复 setFrame 会与动画/约束冲突，
+    // 并可能形成“改 frame→触发 layoutSubviews→再改 frame”的反馈循环，导致 SpringBoard
+    // 崩溃循环注销。UILabel 默认 clipsToBounds=NO，换字体后文字通常仍可完整绘制。
+    // 这里仅计算并缓存度量（供后续安全的布局方案使用），不修改任何几何属性。
     if (!label.superview) return;
     XYBTFontMetrics *m = [[XYBTFontEngine shared] metricsForText:text font:font];
     if (m.width <= 0) return;
-
-    CGRect frame = label.frame;
-    CGFloat neededH = m.ascent + m.descent + m.leading;
-    if (m.glyphDescent > m.descent) neededH += (m.glyphDescent - m.descent);
-    // 高轴拉长后字形更高，按度量把高度撑开，并保持顶部/中心对齐，避免 baseline 为负被裁。
-    CGFloat oldH = frame.size.height;
-    CGFloat newH = ceil(neededH) + 2.0;
-    if (newH > oldH + 0.5) {
-        // 以 label 中心为锚点向下/向上扩展，避免跳动。
-        CGFloat centerY = CGRectGetMidY(frame);
-        frame.size.height = newH;
-        frame.origin.y = centerY - newH / 2.0;
-        label.frame = frame;
-    }
-    // 宽度按 CTLine 实际宽度 + 少量加粗补偿，避免末位被裁。
-    CGFloat neededW = ceil(m.width) + 4.0;
-    if (neededW > frame.size.width + 0.5) {
-        CGFloat centerX = CGRectGetMidX(frame);
-        frame.size.width = neededW;
-        // 对齐方式决定扩展方向：居中则双向，左对齐向右，右对齐向左。
-        if (label.textAlignment == NSTextAlignmentCenter) {
-            frame.origin.x = centerX - neededW / 2.0;
-        } else if (label.textAlignment == NSTextAlignmentRight) {
-            frame.origin.x = centerX - neededW;
-        }
-        label.frame = frame;
-    }
+    st.lastAppliedBounds = label.bounds;
+    (void)m;
 }
 
 - (void)refreshAllLabels {

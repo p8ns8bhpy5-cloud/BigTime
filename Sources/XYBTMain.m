@@ -251,6 +251,47 @@ static void XYBTInstallHooks(void) {
     }
 }
 
+#pragma mark - 崩溃循环熔断（防止无限 respring）
+
+// 记录每次 SpringBoard 加载本 dylib 的时间戳。若 60 秒内加载 >=3 次，
+// 判定为“崩溃→重启→再加载”的循环，本次直接不安装任何 hook，让系统能稳定进入桌面，
+// 用户可在设置/Filza 中卸载或查看日志。熔断后清空计数，给后续启动干净窗口。
+static BOOL XYBTShouldCircuitBreak(void) {
+    const char *path = "/var/mobile/Library/BigTime.launchlog";
+    NSString *pathStr = [NSString stringWithUTF8String:path];
+    NSMutableArray<NSNumber *> *recent = [NSMutableArray array];
+
+    NSString *content = [NSString stringWithContentsOfFile:pathStr
+                                                  encoding:NSUTF8StringEncoding error:nil];
+    if (content.length) {
+        double now0 = [NSDate timeIntervalSinceReferenceDate];
+        for (NSString *line in [content componentsSeparatedByString:@"\n"]) {
+            double t = line.doubleValue;
+            if (t > 0 && now0 - t <= 60.0) [recent addObject:@(t)];
+        }
+    }
+
+    double now = [NSDate timeIntervalSinceReferenceDate];
+    [recent addObject:@(now)];
+
+    // 写回最近 10 条，避免文件无限增长。
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSInteger start = MAX(0, (NSInteger)recent.count - 10);
+    for (NSInteger i = start; i < (NSInteger)recent.count; i++) {
+        [lines addObject:[NSString stringWithFormat:@"%.3f", recent[i].doubleValue]];
+    }
+    NSString *out = [lines componentsJoinedByString:@"\n"];
+    [out writeToFile:pathStr atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    chmod(path, 0666);
+
+    if (recent.count >= 3) {
+        // 熔断：清空计数，本次不装 hook。
+        [@"" writeToFile:pathStr atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        return YES;
+    }
+    return NO;
+}
+
 #pragma mark - constructor
 
 __attribute__((constructor))
@@ -258,6 +299,13 @@ static void XYBTMain(void) {
     XYBTAcquireSingletonLock();
     XYBTLogInit();
     XYBTLogAlways(@"===== BigTime 刘海大字时钟 loaded (com.xiaoyu.bigtime) =====");
+
+    // 崩溃循环熔断：若短时间内反复加载，本次完全不干预，保证能进系统。
+    if (XYBTShouldCircuitBreak()) {
+        XYBTLogAlways(@"[Safety] 检测到短时间内多次加载（疑似崩溃循环），本次已熔断：不安装任何 hook。"
+                      @"如反复出现，请在 Filza 删除 /var/jb/Library/MobileSubstrate/DynamicLibraries/BigTime.dylib 后重启。");
+        return;
+    }
 
     @try {
         [XYBTConfig startObserving];
