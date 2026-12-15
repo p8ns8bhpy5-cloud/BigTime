@@ -154,9 +154,9 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>通知 / 音乐出现时回缩</string>
+			<string>通知 / 音乐挤压回缩</string>
 			<key>footerText</key>
-			<string>锁屏出现通知横幅或音乐播放器时，大时间只收缩垂直拉长长度（宽度、粗细、字号、水平位置不变）并整体上移让位；通知/音乐消失后平滑恢复。</string>
+			<string>通知或音乐播放器卡片的顶部碰到大时间底部后，再往上滑，时间就像被磁铁排斥一样连续挤压变短：上滑多少缩多少，下滑多少连续回弹；只收垂直长度（HGHT），宽度、粗细、字号、水平位置和顶部位置都不变。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -164,11 +164,11 @@
 			<key>key</key>
 			<string>BTShrinkEnabled</string>
 			<key>label</key>
-			<string>启用通知/音乐回缩</string>
+			<string>启用碰撞式连续回缩</string>
 			<key>default</key>
 			<true/>
 			<key>footerText</key>
-			<string>开启后，检测到通知卡片或音乐播放器时时间自动收缩上移。</string>
+			<string>开启后，卡片顶部碰到时间底部即开始连续挤压，跟手可逆；关闭则时间始终保持设定的拉长高度。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -176,7 +176,7 @@
 			<key>key</key>
 			<string>BTShrinkHeight</string>
 			<key>label</key>
-			<string>回缩后高度 HGHT（100-500）</string>
+			<string>最短回缩高度 HGHT（100-500）</string>
 			<key>default</key>
 			<string>100</string>
 			<key>placeholder</key>
@@ -184,23 +184,7 @@
 			<key>keyboardType</key>
 			<string>numbersAndPunctuation</string>
 			<key>footerText</key>
-			<string>出现通知/音乐时时间收缩到的高度轴值，默认 100（收回全部拉长、接近原生高度）；想保留一点修长感可调到 120~160。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>key</key>
-			<string>BTShrinkUpY</string>
-			<key>label</key>
-			<string>回缩时上移量（pt）</string>
-			<key>default</key>
-			<string>40</string>
-			<key>placeholder</key>
-			<string>40</string>
-			<key>keyboardType</key>
-			<string>numbersAndPunctuation</string>
-			<key>footerText</key>
-			<string>回缩时时间整体向上移动的距离（pt），默认 40，给下方通知/音乐卡片让位；觉得顶到状态栏可调小，想让开更多可调大（0-200）。</string>
+			<string>卡片一直上滑到顶时，时间最多收缩到的 HGHT 轴下限，默认 100（接近原生高度）；想保留一点修长感可调到 120~160。碰撞过程中会在“设定高度”和该下限之间连续变化，不会一下跳到底。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
