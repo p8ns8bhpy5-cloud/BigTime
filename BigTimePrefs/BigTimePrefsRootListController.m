@@ -232,6 +232,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 #pragma mark - 日志
 
 static NSString *const kInstallLogPath = @"/var/mobile/BigTime.install.log";
+static NSString *const kCtorMarkPath = @"/var/mobile/BigTime.ctor";
 
 - (void)bt_copyLogPath:(id)sender {
     [UIPasteboard generalPasteboard].string = kLogPath;
@@ -243,17 +244,21 @@ static NSString *const kInstallLogPath = @"/var/mobile/BigTime.install.log";
     [self bt_showAlertWithTitle:@"已清空" message:@"BigTime.log 已清空。"];
 }
 
-// 直接在面板里查看诊断日志（安装日志 + 运行日志），方便截图/复制反馈
+// 直接在面板里查看诊断日志（ctor 注入标记 + 安装日志 + 运行日志），方便截图/复制反馈
 - (void)bt_viewLog:(id)sender {
     NSMutableString *all = [NSMutableString string];
+    NSString *ctor = [NSString stringWithContentsOfFile:kCtorMarkPath
+                                              encoding:NSUTF8StringEncoding error:nil];
     NSString *install = [NSString stringWithContentsOfFile:kInstallLogPath
                                                 encoding:NSUTF8StringEncoding error:nil];
     NSString *run = [NSString stringWithContentsOfFile:kLogPath
                                             encoding:NSUTF8StringEncoding error:nil];
-    [all appendString:@"===== 安装日志 BigTime.install.log =====\n"];
+    [all appendString:@"===== ① 注入标记 BigTime.ctor（最关键）=====\n"];
+    [all appendString:ctor.length ? ctor : @"（无：dylib 从未被 SpringBoard 加载！）\n"];
+    [all appendString:@"\n===== ② 安装日志 BigTime.install.log =====\n"];
     [all appendString:install.length ? install : @"（无：postinst 可能未执行）\n"];
-    [all appendString:@"\n===== 运行日志 BigTime.log =====\n"];
-    [all appendString:run.length ? run : @"（无：dylib 可能未注入或未注销）\n"];
+    [all appendString:@"\n===== ③ 运行日志 BigTime.log =====\n"];
+    [all appendString:run.length ? run : @"（无：ctor 之后的运行日志为空）\n"];
 
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"诊断日志"
                                                                message:nil
