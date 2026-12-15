@@ -203,27 +203,27 @@ static void XYBTHostLayoutSubviews(UIView *self, SEL _cmd) {
 static void XYBTInstallHooks(void) {
     @autoreleasepool {
         // 1) UILabel 文本/字体（全局，仅在识别为时间文本时才改）。
-        //    同时对 _UIAnimatingLabel 等可能 override 了 setText/setFont 的子类单独安装，
-        //    否则子类 override 会绕过 UILabel 基类 hook（参考插件正是这么做的）。
-        NSArray<Class> *labelClasses = @[[UILabel class]];
-        Class animLabel = NSClassFromString(@"_UIAnimatingLabel");
-        if (animLabel && animLabel != [UILabel class]) labelClasses = [labelClasses arrayByAddingObject:animLabel];
-        for (Class lc in labelClasses) {
-            XYBTHookMethodForClass(lc, @selector(setText:), (IMP)XYBTLabelSetText);
-            XYBTHookMethodForClass(lc, @selector(setAttributedText:), (IMP)XYBTLabelSetAttributedText);
-            XYBTHookMethodForClass(lc, @selector(setFont:), (IMP)XYBTLabelSetFont);
-        }
-        XYBTLogAlways(@"[Hook] label setText/setAttributedText/setFont installed for %lu classes",
-                      (unsigned long)labelClasses.count);
+        //    v1.0.0-5：只 hook UILabel 基类（C 函数 IMP，参考插件同款，最稳）。
+        //    不再单独 hook _UIAnimatingLabel 的 setFont: —— 它是系统私有动画 label，
+        //    单独替换其 override 的 setFont: 在 arm64e 上有额外风险；大时钟即使不 hook
+        //    它的 setFont，也会由下方宿主 layoutSubviews 遍历 + UILabel setText hook 覆盖。
+        Class labelCls = [UILabel class];
+        XYBTHookMethodForClass(labelCls, @selector(setText:), (IMP)XYBTLabelSetText);
+        XYBTHookMethodForClass(labelCls, @selector(setAttributedText:), (IMP)XYBTLabelSetAttributedText);
+        XYBTHookMethodForClass(labelCls, @selector(setFont:), (IMP)XYBTLabelSetFont);
+        XYBTLogAlways(@"[Hook] label setText/setAttributedText/setFont installed (UILabel base)");
 
         // 2) 锁屏大时钟宿主（iOS17 现代类 + 旧版类）。
+        //    v1.0.0-5：不再把 _UIAnimatingLabel 本身列为宿主——它是系统私有动画 label，
+        //    其 layoutSubviews 处于数字滚动动画状态机中，hook 它收益为零（label 无容器子视图）
+        //    却有额外崩溃风险。大时钟由真正的容器宿主 CSProminentTimeView 等遍历挂接，
+        //    并由 UILabel setText/setFont 全局 hook 兜底。
         NSArray<NSString *> *hostClasses = @[
             @"CSProminentTimeView",
             @"CSProminentDisplayView",
             @"SBFLockScreenDateView",
             @"SBFLockScreenDateSubtitleDateView",
             @"CSProminentSubtitleDateView",
-            @"_UIAnimatingLabel",
         ];
         for (NSString *name in hostClasses) {
             Class cls = NSClassFromString(name);

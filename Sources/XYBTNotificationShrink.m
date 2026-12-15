@@ -61,6 +61,17 @@ static const NSTimeInterval kRelaxDelay = 0.35;
     if (self.installed) return;
     self.installed = YES;
 
+    // v1.0.0-5 稳定性优先：临时关闭 block-based 通知 hook。
+    // 原因：arm64e 上用 imp_implementationWithBlock 替换 NCNotificationListView /
+    // CSCoverSheetViewController 等系统方法，在部分 iOS17 真机上会在 hook 安装后、
+    // 尚未 attach 时钟时就触发 SpringBoard 崩溃循环。待时钟字体路径验证稳定后，
+    // 改用与 Clock 一致的 C 函数 IMP（无 block trampoline）重写并重新打开。
+    static const BOOL kXYBTShrinkHookEnabled = NO;
+    if (!kXYBTShrinkHookEnabled) {
+        XYBTLogAlways(@"[Shrink] 通知回缩 hook 本版暂不安装（稳定性优先，后续以 C 函数 IMP 重写）");
+        return;
+    }
+
     // 通知列表：didMoveToWindow / layoutSubviews（布局时机已足够覆盖通知出现/上滑）。
     // 注意：绝不 hook setFrame: —— 它的参数是 CGRect 结构体（arm64 走 x2/x3 双寄存器），
     // 用 imp_implementationWithBlock 的 id 签名透传会 ABI 错配导致 SpringBoard 崩溃循环。
@@ -187,6 +198,9 @@ static const NSTimeInterval kRelaxDelay = 0.35;
 #pragma mark - 重算最近通知顶部
 
 - (void)scheduleRecalculate {
+    // v1.0.0-5：hook 未实际安装（稳定性开关关闭）时，整个回缩模块不参与任何布局/动画，
+    // 避免宿主 layoutSubviews 里的调用路径在未初始化状态下产生副作用。
+    if (!self.installed) return;
     if (![XYBTConfig shrinkEnabled]) {
         // 关闭回缩：目标回到默认高度。
         self.targetAxis = [XYBTConfig heightAxis];

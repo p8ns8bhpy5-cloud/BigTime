@@ -12,36 +12,10 @@
 #import <sys/stat.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
-// 滑条 cell 运行时类名在不同 iOS 版本为 PSSliderCell / PSSliderTableCell，
-// 这里不硬 import 私有头，统一用 NSClassFromString 判定，避免头文件缺失导致编译失败。
-static BOOL BTIsSliderCell(id cell) {
-    static Class sliderCls;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        sliderCls = NSClassFromString(@"PSSliderCell") ?: NSClassFromString(@"PSSliderTableCell");
-    });
-    return sliderCls && [cell isKindOfClass:sliderCls];
-}
-
 static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.xiaoyu.bigtime.plist";
 static NSString *const kFontsDir = @"/var/mobile/BigTime/Fonts";
 static NSString *const kPrefsChangedNotification = @"com.xiaoyu.bigtime.prefschanged";
 static NSString *const kLogPath = @"/var/mobile/Library/BigTime.log";
-
-// 滑条 key -> 显示格式
-static NSDictionary *SliderFormatMap(void) {
-    static NSDictionary *m;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        m = @{
-            @"Height": @{@"fmt": @"%.0f", @"unit": @""},
-            @"Width":  @{@"fmt": @"%.0f", @"unit": @""},
-            @"Weight": @{@"fmt": @"%.0f", @"unit": @""},
-            @"ShrinkHeight": @{@"fmt": @"%.0f", @"unit": @""},
-        };
-    });
-    return m;
-}
 
 @interface BigTimePrefsRootListController () <UIDocumentPickerDelegate>
 @end
@@ -83,69 +57,13 @@ static NSDictionary *SliderFormatMap(void) {
         return;
     }
     [self bt_postChanged];
-    // 滑条拖动时不整表 reload（会打断手势），只更新数值标签；开关/字体变化才 reload。
-    if (![SliderFormatMap() objectForKey:key]) {
-        [self reloadSpecifiers];
-    } else {
-        [self bt_updateSliderValueLabels];
-    }
+    // 滑条/开关拖动时不整表 reload（会打断手势）；系统 cell 自身会刷新显示。
 }
 
 - (void)bt_postChanged {
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
                                          (__bridge CFStringRef)kPrefsChangedNotification,
                                          NULL, NULL, YES);
-}
-
-#pragma mark - 滑条数值显示
-
-- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell
-forRowAtIndexPath:(NSIndexPath *)indexPath {
-    [super tableView:tableView willDisplayCell:cell forRowAtIndexPath:indexPath];
-    PSSpecifier *spec = [self specifierAtIndexPath:indexPath];
-    NSString *key = [spec propertyForKey:@"key"];
-    if (!key || !SliderFormatMap()[key]) return;
-    if (BTIsSliderCell(cell)) {
-        [self bt_attachValueLabelToSliderCell:cell specifier:spec];
-    }
-}
-
-- (void)bt_attachValueLabelToSliderCell:(id)cell specifier:(PSSpecifier *)spec {
-    UITableViewCell *tableCell = (UITableViewCell *)cell;
-    // PSSliderCell 内部有 slider；在其右侧加一个数值 label（用关联对象复用）。
-    UILabel *valueLabel = objc_getAssociatedObject(tableCell, @selector(bt_attachValueLabelToSliderCell:specifier:));
-    if (!valueLabel) {
-        valueLabel = [[UILabel alloc] init];
-        valueLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-        valueLabel.textColor = [UIColor secondaryLabelColor];
-        valueLabel.textAlignment = NSTextAlignmentRight;
-        valueLabel.tag = 9527;
-        [tableCell.contentView addSubview:valueLabel];
-        objc_setAssociatedObject(tableCell, @selector(bt_attachValueLabelToSliderCell:specifier:),
-                                 valueLabel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    id v = [self readPreferenceValue:spec];
-    double dv = [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 0;
-    NSString *key = [spec propertyForKey:@"key"];
-    NSDictionary *fmt = SliderFormatMap()[key];
-    valueLabel.text = [NSString stringWithFormat:fmt[@"fmt"] ?: @"%.0f", dv];
-    [valueLabel sizeToFit];
-    CGRect b = tableCell.contentView.bounds;
-    valueLabel.frame = CGRectMake(b.size.width - valueLabel.frame.size.width - 16,
-                                 (b.size.height - valueLabel.frame.size.height) / 2.0,
-                                 valueLabel.frame.size.width, valueLabel.frame.size.height);
-    // 让 slider 给数值留空间：PSSliderCell 的 slider 通常铺满，这里把 label 置于最上层即可。
-    [tableCell.contentView bringSubviewToFront:valueLabel];
-}
-
-- (void)bt_updateSliderValueLabels {
-    for (UITableViewCell *cell in self.table.visibleCells) {
-        if (BTIsSliderCell(cell)) {
-            NSIndexPath *ip = [self.table indexPathForCell:cell];
-            PSSpecifier *spec = [self specifierAtIndexPath:ip];
-            if (spec) [self bt_attachValueLabelToSliderCell:cell specifier:spec];
-        }
-    }
 }
 
 #pragma mark - 字体库枚举 / 导入 / 选择

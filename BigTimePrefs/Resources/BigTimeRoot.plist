@@ -29,7 +29,7 @@
 
 		<!-- 拉长 HGHT 100-500 -->
 		<dict>
-			<key>cell</key><string>PSSliderCell</string>
+			<key>cell</key><string>PSSliderTableCell</string>
 			<key>default</key><real>100</real>
 			<key>key</key><string>Height</string>
 			<key>label</key><string>拉长（高度）</string>
@@ -40,7 +40,7 @@
 
 		<!-- 宽度 wdth 60-100 -->
 		<dict>
-			<key>cell</key><string>PSSliderCell</string>
+			<key>cell</key><string>PSSliderTableCell</string>
 			<key>default</key><real>100</real>
 			<key>key</key><string>Width</string>
 			<key>label</key><string>宽度（越小越窄）</string>
@@ -51,7 +51,7 @@
 
 		<!-- 粗细 wght 1-1000 -->
 		<dict>
-			<key>cell</key><string>PSSliderCell</string>
+			<key>cell</key><string>PSSliderTableCell</string>
 			<key>default</key><real>400</real>
 			<key>key</key><string>Weight</string>
 			<key>label</key><string>粗细（字重）</string>
@@ -76,7 +76,7 @@
 		</dict>
 
 		<dict>
-			<key>cell</key><string>PSSliderCell</string>
+			<key>cell</key><string>PSSliderTableCell</string>
 			<key>default</key><real>100</real>
 			<key>key</key><string>ShrinkHeight</string>
 			<key>label</key><string>回缩后高度</string>

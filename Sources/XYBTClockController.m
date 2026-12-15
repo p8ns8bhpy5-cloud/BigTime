@@ -127,7 +127,7 @@ static const void *kXYBTLabelStateKey = &kXYBTLabelStateKey;
     static NSArray<NSString *> *pure = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        pure = @[@"CSProminentTimeView", @"CSProminentDisplayView", @"_UIAnimatingLabel"];
+        pure = @[@"CSProminentTimeView", @"CSProminentDisplayView"];
     });
     for (NSString *p in pure) {
         if ([cn isEqualToString:p] || [cn containsString:p]) return YES;
