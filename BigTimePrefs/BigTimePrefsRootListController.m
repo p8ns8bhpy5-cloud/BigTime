@@ -481,6 +481,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 #pragma mark - BigTime 诊断（安全弹窗：只用 message，绝不用 KVC 塞 textView，避免 iOS17 崩溃）
 
 static NSString *const kBTLogPath      = @"/var/mobile/BigTime.log";
+static NSString *const kBTArtworkLogPath = @"/var/mobile/BigTime.artwork.log";
 static NSString *const kBTCtorPath     = @"/var/mobile/BigTime.ctor";
 static NSString *const kBTInstallPath  = @"/var/mobile/BigTime.install.log";
 
@@ -554,6 +555,9 @@ static NSString *const kBTInstallPath  = @"/var/mobile/BigTime.install.log";
     [full appendString:@"\n\n----- 注入标记内容 -----\n"];
     NSString *ctor = [self bt_readFile:kBTCtorPath maxBytes:1000] ?: @"（无）";
     [full appendString:ctor];
+    [full appendString:@"\n\n----- 封面/音乐诊断（末尾 30000 字节，点封面放大后自动记录）-----\n"];
+    NSString *art = [self bt_readFile:kBTArtworkLogPath maxBytes:30000] ?: @"（无；请在锁屏播放音乐并点封面放大后再复制）";
+    [full appendString:art];
     return full;
 }
 
@@ -587,10 +591,10 @@ static NSString *const kBTInstallPath  = @"/var/mobile/BigTime.install.log";
 - (void)bt_clearLog:(id)sender {
     @try {
         NSFileManager *fm = [NSFileManager defaultManager];
-        for (NSString *p in @[kBTLogPath, kBTCtorPath]) {
+        for (NSString *p in @[kBTLogPath, kBTArtworkLogPath, kBTCtorPath]) {
             if ([fm fileExistsAtPath:p]) [fm removeItemAtPath:p error:nil];
         }
-        [self lt_showAlertWithTitle:@"已清空" message:@"运行日志与注入标记已清空。请注销后重新打开锁屏，再点“查看诊断日志”。"];
+        [self lt_showAlertWithTitle:@"已清空" message:@"运行日志、封面诊断与注入标记已清空。请注销后重新打开锁屏，播放音乐并点封面放大，再点“查看诊断日志”。"];
     } @catch (NSException *e) {
         [self lt_showAlertWithTitle:@"清空失败" message:e.reason ?: @"未知异常"];
     }
