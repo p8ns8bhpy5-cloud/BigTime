@@ -649,6 +649,8 @@ static BOOL           gArtworkBig = NO;       // 当前是否处于“大封面�
 static CGFloat        gArtworkW = 0.0;        // 最近一次封面 window 宽度（诊断）
 static CGFloat        gArtworkH = 0.0;        // 最近一次封面 window 高度（诊断）
 static NSTimeInterval gArtworkLastLog = 0;    // 封面候选诊断日志节流
+static NSTimeInterval gArtworkLastDump = 0;   // 放大态视图树 dump 节流（每次进入放大态 dump 一次）
+static BOOL           gArtworkWasBig = NO;    // 上一轮是否处于大封面态（用于 EXPAND/COLLAPSE 边沿事件）
 
 // 按指定 HGHT 轴实测“00:00”字形高度（碰撞几何用）；失败时用与 BTApplyTimeLayout 一致的经验公式兜底。
 // 必须放在 gBTSize/gBTWidth/gBTWeight 全局声明之后。
@@ -1833,6 +1835,18 @@ static NSArray<UIWindow *> *BTAllWindows(void) {
     return arr;
 }
 
+// 所有 window 概览（类名/frame/key/hidden），放大事件时写入日志，确认封面到底在哪个 window。
+static NSString *BTAllWindowsOverview(void) {
+    NSMutableArray *parts = [NSMutableArray array];
+    for (UIWindow *w in BTAllWindows()) {
+        [parts addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f@(%.0f,%.0f)%@%@",
+            NSStringFromClass(w.class), w.bounds.size.width, w.bounds.size.height,
+            w.bounds.origin.x, w.bounds.origin.y,
+            w.isKeyWindow ? @"/key" : @"", w.hidden ? @"/HID" : @""]];
+    }
+    return [parts componentsJoinedByString:@" || "];
+}
+
 // 递归扫描：命中通知卡片/音乐控件返回 YES；outTop 输出最靠上命中视图相对 window 的顶部 y，
 // outClass 输出其类名，outView 输出该视图引用（供每帧直接读实时 frame，实现拖动跟手）。
 static BOOL BTShrinkScanView(UIView *view, UIWindow *win, CGFloat *outTop, NSString **outClass, UIView **outView) {
@@ -1876,14 +1890,33 @@ static BOOL BTIsMediaContainerClass(NSString *cn) {
            [cn containsString:@"Music"];
 }
 
+// 干扰类：控制中心/键盘/系统输入/我们自建的时间标签/桌面图标，绝不能当成锁屏大封面。
+static BOOL BTIsArtworkNoiseClass(NSString *cn) {
+    return [cn hasPrefix:@"CCUI"] || [cn hasPrefix:@"BSUI"] ||
+           [cn hasPrefix:@"UIInputSet"] || [cn hasPrefix:@"UIKeyboard"] ||
+           [cn hasPrefix:@"UIRemoteKeyboard"] || [cn hasPrefix:@"BTTimeLabel"] ||
+           [cn hasPrefix:@"SBHomeScreen"] || [cn hasPrefix:@"SBIcon"] ||
+           [cn hasPrefix:@"SBFolder"] || [cn hasPrefix:@"SBAppStatusBar"] ||
+           [cn containsString:@"Wallpaper"];
+}
+
+// 大封面几何判据（用视图自身 bounds，不受 transform/坐标转换影响）。
+// 全屏专辑封面在 320 坐标系约 240x243（近方形），放宽比例到 0.5~2.2 以兼容不同机型/裁剪。
+static BOOL BTArtworkLooksBig(CGFloat w, CGFloat h, CGFloat screenW, CGFloat screenH) {
+    if (w <= 0.0 || h <= 0.0 || screenW <= 0.0 || screenH <= 0.0) return NO;
+    if (w >= screenW * 0.50 && h >= screenH * 0.22) return YES;
+    if (w >= 150.0 && h >= 120.0 && w >= screenW * 0.45) return YES;
+    return NO;
+}
+
 // 递归扫描“放大的音乐封面”。
 // 不依赖单一私有类名（iOS17 各版本类名可能变化），用多信号：
-//   ① 类名含 Artwork/Cover/AlbumArt/ArtView（强信号，直接视为封面候选）；
-//   ② 或位于音乐容器内的 UIImageView 子类（封面通常是图片视图）。
-// 命中“大封面”判据：window 坐标宽度 ≥ 屏宽*0.55 且 ≥150pt、接近方形(0.6~1.7)、可见。
-// 紧凑态小封面约 56~64pt，远低于阈值，不会误判；大方形封面约 290pt、全屏封面更宽，均命中。
+//   ① 类名含 Artwork/AlbumArt/ArtView/CoverView（强信号，直接视为封面候选）；
+//   ② 位于音乐容器内的 UIImageView 子类（封面通常是图片视图）；
+//   ③ 脱离媒体容器的超大 UIImageView（全屏封面可能被系统移到独立全屏容器）。
+// 紧凑态小封面约 56~92pt，远低于阈值，不会误判；大封面约 240pt、全屏封面更宽，均命中。
 // outBigView/outBigClass/outW/outH 输出最大的命中封面；
-// outCandidates 记录所有封面候选；outBigShapes 记录所有“大尺寸方形视图”的真实类名（兜底校准）。
+// outCandidates 记录所有封面候选；outBigShapes 记录所有“大尺寸视图”的真实类名（兜底校准）。
 static BOOL BTShrinkScanArtwork(UIView *view, UIWindow *win, BOOL inMedia,
                                 UIView **outBigView, NSString **outBigClass,
                                 CGFloat *outW, CGFloat *outH,
@@ -1896,19 +1929,22 @@ static BOOL BTShrinkScanArtwork(UIView *view, UIWindow *win, BOOL inMedia,
                    [cn containsString:@"ArtView"] || [cn containsString:@"CoverView"] ||
                    [cn containsString:@"ArtworkView"];
     BOOL isImageView = [view isKindOfClass:[UIImageView class]];
-    BOOL candidate = (nameArt || (selfMedia && isImageView));
+    BOOL noise = BTIsArtworkNoiseClass(cn);
+    BOOL candidate = !noise && (nameArt || (selfMedia && isImageView));
 
     BOOL big = NO;
     if (!view.hidden && view.alpha > 0.05 && view.window) {
+        // 自身尺寸（bounds），避免 transform 缩放/坐标转换造成的误判
+        CGFloat w = view.bounds.size.width, h = view.bounds.size.height;
         CGRect r = [view convertRect:view.bounds toView:win];
-        CGFloat w = CGRectGetWidth(r), h = CGRectGetHeight(r);
         CGFloat screenW = win.bounds.size.width > 0 ? win.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
-        CGFloat minW = MAX(150.0, screenW * 0.55);
+        CGFloat screenH = win.bounds.size.height > 0 ? win.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
+        BOOL looksBig = BTArtworkLooksBig(w, h, screenW, screenH);
 
-        // 诊断：所有大尺寸、接近方形的可见视图（不要求是封面候选），用于在漏检时定位真实类名
-        if (outBigShapes && w >= 150.0 && h >= 120.0 && outBigShapes.count < 14) {
+        // 诊断：所有大尺寸可见视图（不要求是封面候选），用于在漏检时定位真实类名
+        if (outBigShapes && looksBig && outBigShapes.count < 18) {
             CGFloat ratio = w / MAX(h, 1.0);
-            if (ratio >= 0.6 && ratio <= 1.7) {
+            if (ratio >= 0.45 && ratio <= 2.4) {
                 [outBigShapes addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f@(%.0f,%.0f)%@",
                     cn, w, h, CGRectGetMinX(r), CGRectGetMinY(r),
                     (nameArt ? @"/ART" : (isImageView ? @"/IMG" : @""))]];
@@ -1918,16 +1954,20 @@ static BOOL BTShrinkScanArtwork(UIView *view, UIWindow *win, BOOL inMedia,
             [outCandidates addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f@(%.0f,%.0f)%@",
                 cn, w, h, CGRectGetMinX(r), CGRectGetMinY(r), nameArt ? @"/name" : @"/img"]];
         }
-        if (candidate && w >= minW && h >= 80.0) {
-            CGFloat ratio = w / MAX(h, 1.0);
-            if (ratio >= 0.6 && ratio <= 1.7) {
-                big = YES;
-                if (outBigView && (!*outBigView || w > *outW)) {
-                    *outBigView = view;
-                    if (outBigClass) *outBigClass = cn;
-                    if (outW) *outW = w;
-                    if (outH) *outH = h;
-                }
+        // 命中层：强类名封面 / 媒体容器内图片 / 超大图片兜底（要求更大，避免误判壁纸）
+        BOOL hit = NO;
+        if (looksBig && !noise) {
+            if (nameArt) hit = YES;
+            else if (selfMedia && isImageView) hit = YES;
+            else if (isImageView && w >= screenW * 0.60 && h >= screenH * 0.30) hit = YES;
+        }
+        if (hit) {
+            big = YES;
+            if (outBigView && (!*outBigView || w > *outW)) {
+                *outBigView = view;
+                if (outBigClass) *outBigClass = cn;
+                if (outW) *outW = w;
+                if (outH) *outH = h;
             }
         }
     }
@@ -1936,6 +1976,25 @@ static BOOL BTShrinkScanArtwork(UIView *view, UIWindow *win, BOOL inMedia,
                                 outCandidates, outBigShapes)) big = YES;
     }
     return big;
+}
+
+// dump 整个 window 视图树（限节点数/长度），放大瞬间写入日志，供漏检时一次定位真实类名与层级。
+static NSString *BTDumpViewTree(UIView *root, NSUInteger maxNodes) {
+    NSMutableString *s = [NSMutableString string];
+    __block NSUInteger n = 0;
+    void (^walk)(UIView *, NSUInteger) = ^(UIView *v, NSUInteger depth) {
+        if (!v || n >= maxNodes || s.length > 2400) return;
+        n++;
+        CGRect wr = v.window ? [v convertRect:v.bounds toView:v.window] : v.frame;
+        NSString *pad = [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0];
+        [s appendFormat:@"\n%@%@ %.0fx%.0f@(%.0f,%.0f)%@%@",
+            pad, NSStringFromClass(v.class), wr.size.width, wr.size.height,
+            wr.origin.x, wr.origin.y,
+            v.hidden ? @" HID" : @"", (v.alpha < 0.05) ? @" INVIS" : @""];
+        for (UIView *sub in v.subviews) walk(sub, depth + 1);
+    };
+    walk(root, 0);
+    return s;
 }
 
 static void BTShrinkStopLink(void) {
@@ -2012,20 +2071,17 @@ static void BTShrinkTick(CADisplayLink *link) {
         }
 
         // —— 最高优先级：音乐封面被点击放大 → 时间直接缩到最短轴（默认100）——
-        // 每帧读缓存封面的实时尺寸（封面放大/缩回动画过程中连续判定），不重新遍历视图树。
+        // 每帧读缓存封面的实时 bounds（放大/缩回动画过程中连续判定），不重新遍历视图树。
         BOOL bigArt = NO;
         CGFloat artW = 0, artH = 0;
-        UIWindow *artWin = gArtworkWin ?: win;
-        if (gArtworkView && artWin && !gArtworkView.hidden && gArtworkView.alpha > 0.05 &&
-            gArtworkView.window == artWin) {
-            CGRect ar = [gArtworkView convertRect:gArtworkView.bounds toView:artWin];
-            artW = CGRectGetWidth(ar); artH = CGRectGetHeight(ar);
+        UIWindow *artWin = gArtworkWin;
+        if (gArtworkView && !gArtworkView.hidden && gArtworkView.alpha > 0.05 && gArtworkView.window) {
+            artWin = gArtworkView.window;   // 以封面实际所在 window 为准，避免缓存 window 偏差
+            artW = gArtworkView.bounds.size.width;
+            artH = gArtworkView.bounds.size.height;
             CGFloat screenW = artWin.bounds.size.width > 0 ? artWin.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
-            CGFloat minW = MAX(150.0, screenW * 0.55);
-            if (artW >= minW && artH >= 80.0) {
-                CGFloat ratio = artW / MAX(artH, 1.0);
-                if (ratio >= 0.6 && ratio <= 1.7) bigArt = YES;
-            }
+            CGFloat screenH = artWin.bounds.size.height > 0 ? artWin.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
+            if (BTArtworkLooksBig(artW, artH, screenW, screenH)) bigArt = YES;
         }
         if (bigArt) gArtworkBig = YES;
         else if (!gArtworkView) gArtworkBig = NO;   // 封面视图被释放/消失
@@ -2042,7 +2098,7 @@ static void BTShrinkTick(CADisplayLink *link) {
                 BTApplyTimeLayout(gShrinkAxis, gBTBaseTopY);
                 gShrinkLastAppliedAxis = gShrinkAxis;
             }
-            if (now - gShrinkLastTickLog > 0.25) {
+            if (now - gShrinkLastTickLog > 1.0) {
                 gShrinkLastTickLog = now;
                 writeLog([NSString stringWithFormat:
                     @"[SHRINK] BIG-ARTWORK cls=%@ %.0fx%.0f targetAxis=%.1f axis=%.1f minAxis=%.0f",
@@ -2138,9 +2194,10 @@ static void BTShrinkPoll(void) {
         UIView *foundCard = nil;
         BOOL found = BTShrinkScanView(win, win, &top, &foundClass, &foundCard);
 
-        // 同步扫描“放大的音乐封面”：遍历所有 window 兜底（封面理论上在锁屏 window），
-        // 取最大的命中；0.08s 一次，锁屏视图树不大，开销可忽略。
+        // 扫描“放大的音乐封面”：遍历所有 window（全屏封面可能在独立 window），取最大命中。
+        // 0.08s 一次，锁屏视图树不大，开销可忽略。
         UIView *bigArt = nil;
+        UIWindow *bigArtWin = nil;
         NSString *bigArtClass = nil;
         CGFloat artW = 0, artH = 0;
         NSMutableArray *cands = [NSMutableArray array];
@@ -2154,7 +2211,8 @@ static void BTShrinkPoll(void) {
             [cands addObjectsFromArray:c];
             [bigShapes addObjectsFromArray:sh];
             if (hit && candView && (!bigArt || cw > artW)) {
-                artBig = YES; bigArt = candView; bigArtClass = candClass; artW = cw; artH = ch;
+                artBig = YES; bigArt = candView; bigArtWin = w;
+                bigArtClass = candClass; artW = cw; artH = ch;
             }
         }
 
@@ -2179,28 +2237,47 @@ static void BTShrinkPoll(void) {
         // 封面放大态缓存 + 诊断
         if (artBig && bigArt) {
             gArtworkView = bigArt;
-            gArtworkWin = win;
+            gArtworkWin = bigArtWin;   // 修复：必须用封面实际所在 window，而非外层锁屏 win
             gArtworkClass = bigArtClass;
             gArtworkW = artW; gArtworkH = artH;
             gArtworkBig = YES;
             gShrinkLastFound = now;
             BTShrinkStartAnim();
+            // 进入放大态边沿：立即 dump 该 window 完整视图树（限频），漏检时凭此一次定位真实类名/层级
+            if (!gArtworkWasBig) {
+                gArtworkWasBig = YES;
+                if (now - gArtworkLastDump > 1.0) {
+                    gArtworkLastDump = now;
+                    writeLog([NSString stringWithFormat:
+                        @"[ARTWORK-EVENT] EXPAND cls=%@ %.0fx%.0f win=%@%@ wins=[%@] tree=%@",
+                        bigArtClass ?: @"?", artW, artH,
+                        NSStringFromClass(bigArtWin.class),
+                        bigArtWin.isKeyWindow ? @"(key)" : @"",
+                        BTAllWindowsOverview(),
+                        BTDumpViewTree(bigArtWin, 200)]);
+                }
+            }
         } else {
-            // 本轮没扫到大封面：若缓存视图已不在窗口树则清掉（tick 每帧也会按实时尺寸复核）
-            if (gArtworkView && gArtworkView.window != win) {
+            // 本轮没扫到大封面：仅当缓存视图已脱离窗口树才清（动画中短暂低于阈值时保留，tick 实时复核）
+            if (gArtworkView && !gArtworkView.window) {
                 gArtworkView = nil;
                 gArtworkWin = nil;
                 gArtworkClass = nil;
                 gArtworkBig = NO;
             }
+            if (gArtworkWasBig) {
+                gArtworkWasBig = NO;
+                writeLog(@"[ARTWORK-EVENT] COLLAPSE（封面缩回/消失，时间恢复连续映射）");
+            }
         }
-        // 封面诊断日志（每 2s 一条）：打印候选 + 所有大方形视图真实类名/尺寸，漏检时可凭此一次校准
+        // 封面诊断日志（每 2s 一条）：打印候选 + 所有大尺寸视图真实类名/尺寸，漏检时可凭此一次校准
         if (now - gArtworkLastLog > 2.0) {
             gArtworkLastLog = now;
             if (artBig || cands.count > 0 || bigShapes.count > 0) {
                 writeLog([NSString stringWithFormat:
-                    @"[ARTWORK-SCAN] big=%d hit=%@ %.0fx%.0f | candidates=[%@] | bigShapes=[%@]",
+                    @"[ARTWORK-SCAN] big=%d hit=%@ %.0fx%.0f win=%@ | candidates=[%@] | bigShapes=[%@]",
                     artBig, bigArtClass ?: @"-", artW, artH,
+                    bigArtWin ? NSStringFromClass(bigArtWin.class) : @"-",
                     cands.count ? [cands componentsJoinedByString:@" | "] : @"",
                     bigShapes.count ? [bigShapes componentsJoinedByString:@" | "] : @""]);
             }
@@ -2227,6 +2304,7 @@ static void BTShrinkReset(void) {
     gArtworkWin = nil;
     gArtworkClass = nil;
     gArtworkBig = NO;
+    gArtworkWasBig = NO;
     gArtworkW = 0; gArtworkH = 0;
     gShrinkAxis = gBTBaseAxis;
     gShrinkTargetAxis = gBTBaseAxis;
@@ -2460,9 +2538,18 @@ static void startTimerIfNeeded(void) {
             // （v1.0.0-36：由 %8 提到 %4，缩短充电图标出现后到被覆盖的窗口期）
             hideLockScreenExtras();
         }
-        // 诊断：每 5 秒记录一次锚点父链 transform，上滑/解锁动画时观察 tx/ty 是否变化
+        // 诊断：锚点父链仅在“发生变化”时记录（静止不刷屏，避免超长 chain 冲掉封面 EXPAND 事件）；
+        // 另每 ~30s 一条轻量心跳，证明定时器存活。
         if (gAnchorView && (++gAnchorTick % 40 == 0)) {
-            writeLog([NSString stringWithFormat:@"[ANCHOR-TICK] chain=%@", describeViewChain(gAnchorView)]);
+            NSString *chain = describeViewChain(gAnchorView);
+            static NSString *lastAnchorChain = nil;
+            static NSInteger anchorHeartbeat = 0;
+            if (![chain isEqualToString:lastAnchorChain]) {
+                lastAnchorChain = chain;
+                writeLog([NSString stringWithFormat:@"[ANCHOR-CHG] chain=%@", chain]);
+            } else if ((++anchorHeartbeat % 6) == 0) {
+                writeLog(@"[ANCHOR-OK] 锚点父链无变化");
+            }
         }
     });
     dispatch_resume(gTimer);
