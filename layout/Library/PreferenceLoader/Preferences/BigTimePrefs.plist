@@ -6,10 +6,10 @@
 	<dict>
 		<key>bundle</key>
 		<string>BigTimePrefs</string>
+		<key>cell</key>
+		<string>PSLinkCell</string>
 		<key>detail</key>
 		<string>BigTimePrefsRootListController</string>
-		<key>icon</key>
-		<string>BigTimePrefs</string>
 		<key>isController</key>
 		<true/>
 		<key>label</key>
