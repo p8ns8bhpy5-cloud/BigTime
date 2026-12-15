@@ -112,6 +112,12 @@
 
 		<dict>
 			<key>cell</key><string>PSButtonCell</string>
+			<key>label</key><string>查看诊断日志（反馈用）</string>
+			<key>action</key><string>bt_viewLog:</string>
+		</dict>
+
+		<dict>
+			<key>cell</key><string>PSButtonCell</string>
 			<key>label</key><string>复制日志路径</string>
 			<key>action</key><string>bt_copyLogPath:</string>
 		</dict>

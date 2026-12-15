@@ -231,14 +231,47 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 #pragma mark - 日志
 
+static NSString *const kInstallLogPath = @"/var/mobile/BigTime.install.log";
+
 - (void)bt_copyLogPath:(id)sender {
     [UIPasteboard generalPasteboard].string = kLogPath;
-    [self bt_showAlertWithTitle:@"已复制" message:kLogPath];
+    [self bt_showAlertWithTitle:@"已复制日志路径" message:kLogPath];
 }
 
 - (void)bt_clearLog:(id)sender {
     [@"" writeToFile:kLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     [self bt_showAlertWithTitle:@"已清空" message:@"BigTime.log 已清空。"];
+}
+
+// 直接在面板里查看诊断日志（安装日志 + 运行日志），方便截图/复制反馈
+- (void)bt_viewLog:(id)sender {
+    NSMutableString *all = [NSMutableString string];
+    NSString *install = [NSString stringWithContentsOfFile:kInstallLogPath
+                                                encoding:NSUTF8StringEncoding error:nil];
+    NSString *run = [NSString stringWithContentsOfFile:kLogPath
+                                            encoding:NSUTF8StringEncoding error:nil];
+    [all appendString:@"===== 安装日志 BigTime.install.log =====\n"];
+    [all appendString:install.length ? install : @"（无：postinst 可能未执行）\n"];
+    [all appendString:@"\n===== 运行日志 BigTime.log =====\n"];
+    [all appendString:run.length ? run : @"（无：dylib 可能未注入或未注销）\n"];
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"诊断日志"
+                                                               message:nil
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(0, 0, 270, 320)];
+    tv.editable = NO;
+    tv.font = [UIFont systemFontOfSize:11];
+    tv.text = all;
+    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [ac setValue:tv forKey:@"contentViewController"];
+
+    [ac addAction:[UIAlertAction actionWithTitle:@"复制全部"
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [UIPasteboard generalPasteboard].string = all;
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 #pragma mark - 提示
